@@ -277,8 +277,10 @@ static Type *check_node(ASTNode *node) {
             break;
         }
         case AST_MATCH: {
-            // check_node(node->data.match_stmt.expr);
-            check_node(node->data.match_stmt.expr);
+            Type *scrutinee_t = check_node(node->data.match_stmt.expr);
+            if (scrutinee_t && (!node->data.match_stmt.expr->resolved_type || node->data.match_stmt.expr->resolved_type->kind == TYPE_UNKNOWN)) {
+                node->data.match_stmt.expr->resolved_type = scrutinee_t;
+            }
             Type *arm_t = type_primitive(PRIM_VOID);
             for (int i = 0; i < node->data.match_stmt.arm_count; i++) {
                 ASTNode *arm = node->data.match_stmt.arms[i];

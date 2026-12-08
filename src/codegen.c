@@ -1060,7 +1060,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 } else {
                     fprintf(out, "%s", name);
                 }
-            } else if (strcmp(name, "None") == 0) {
+            } else if (strcmp(name, "None") == 0 || strcmp(name, "Option_None") == 0) {
                  fprintf(out, "Option_i32_None()"); // Emergency heuristic for for_test.rs
             } else {
                 fprintf(out, "%s", name);

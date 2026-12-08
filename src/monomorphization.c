@@ -705,6 +705,40 @@ static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int c
     return new_node;
 }
 
+static const char *infer_literal_elem_type(ASTNode *arg) {
+    if (!arg) return NULL;
+    if (arg->type == AST_LITERAL) return (arg->data.literal.value && strchr(arg->data.literal.value, '.')) ? "f64" : "i32";
+    if (arg->type == AST_BOOL_LITERAL) return "bool";
+    return NULL;
+}
+
+static void infer_vec_element_types(ASTNode *block) {
+    for (int i = 0; i < block->data.block.count; i++) {
+        ASTNode *decl = block->data.block.statements[i];
+        if (!decl || decl->type != AST_VAR_DECL || decl->data.var_decl.type_name || !decl->data.var_decl.init) continue;
+        ASTNode *init = decl->data.var_decl.init;
+        if (init->type != AST_CALL || !init->data.call.name) continue;
+        if (strcmp(init->data.call.name, "Vec::new") != 0 && strcmp(init->data.call.name, "Vec_new") != 0) continue;
+        const char *elem = NULL;
+        for (int j = i + 1; j < block->data.block.count && !elem; j++) {
+            ASTNode *s = block->data.block.statements[j];
+            if (!s || s->type != AST_METHOD_CALL || !s->data.method_call.receiver) continue;
+            ASTNode *recv = s->data.method_call.receiver;
+            if (recv->type != AST_IDENT || strcmp(recv->data.ident.name, decl->data.var_decl.name) != 0) continue;
+            if (strcmp(s->data.method_call.method_name, "push") != 0 || s->data.method_call.arg_count != 1) continue;
+            elem = infer_literal_elem_type(s->data.method_call.args[0]);
+        }
+        if (!elem) continue;
+        char *type_str = malloc(strlen("Vec<>") + strlen(elem) + 1);
+        sprintf(type_str, "Vec<%s>", elem);
+        decl->data.var_decl.type_name = type_str;
+        char *call_str = malloc(strlen("Vec__new") + strlen(elem) + 1);
+        sprintf(call_str, "Vec_%s_new", elem);
+        free(init->data.call.name);
+        init->data.call.name = call_str;
+    }
+}
+
 static void walk_and_specialize(ASTNode *node, char **params, char **args, int count) {
     if (!node) return;
     switch (node->type) {
@@ -730,6 +764,7 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
             for (int i = 0; i < node->data.enum_variant.field_count; i++) walk_and_specialize(node->data.enum_variant.fields[i], params, args, count);
             break;
         case AST_BLOCK:
+            infer_vec_element_types(node);
             for (int i = 0; i < node->data.block.count; i++) walk_and_specialize(node->data.block.statements[i], params, args, count);
             break;
         case AST_FUNC:
