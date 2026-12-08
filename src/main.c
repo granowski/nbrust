@@ -456,10 +456,10 @@ static void maybe_inject_prelude(const char *path, const char *source) {
                         "    }\n"
                         "}\n");
     if (strstr(source, "String") && !strstr(source, "struct String"))
-        strcat(prelude, "pub struct String { data: *mut u8, len: usize, cap: usize, }\n"
+        strcat(prelude, "pub struct String { data: &str, }\n"
                         "impl String {\n"
-                        "    pub fn from(s: &str) -> String { return String { data: 0 as *mut u8, len: 0, cap: 0 }; }\n"
-                        "    pub fn len(&self) -> usize { return self.len; }\n"
+                        "    pub fn from(s: &str) -> String { return String { data: s }; }\n"
+                        "    pub fn as_str(&self) -> &str { return self.data; }\n"
                         "}\n");
     if (prelude[0]) inject_prelude(prelude);
 }

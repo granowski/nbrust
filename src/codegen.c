@@ -311,6 +311,25 @@ static void codegen_node(ASTNode *node, FILE *out) {
     codegen_node_ext(node, out, 0);
 }
 
+static int codegen_is_string_struct(Type *t) {
+    return t && t->kind == TYPE_STRUCT && t->data.struct_type.name && strcmp(t->data.struct_type.name, "String") == 0;
+}
+
+static void codegen_print_arg(ASTNode *arg, FILE *out) {
+    Type *at = arg->resolved_type;
+    if (codegen_is_string_struct(at)) {
+        fprintf(out, "(");
+        codegen_node_ext(arg, out, 1);
+        fprintf(out, ").data");
+    } else if (at && at->kind == TYPE_REFERENCE && codegen_is_string_struct(at->data.reference.inner)) {
+        fprintf(out, "(*(");
+        codegen_node_ext(arg, out, 1);
+        fprintf(out, ")).data");
+    } else {
+        codegen_node_ext(arg, out, 1);
+    }
+}
+
 static int codegen_returns_value(ASTNode *func) {
     return func->data.func.return_type && strcmp(func->data.func.return_type, "void") != 0 && strcmp(func->data.func.return_type, "()") != 0;
 }
@@ -835,10 +854,12 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                                         case PRIM_USIZE: spec = 'z'; break; // %zu
                                         default: spec = 'd'; break;
                                     }
+                                } else if (codegen_is_string_struct(t)) {
+                                    spec = 's';
                                 } else if (t->kind == TYPE_REFERENCE) {
                                     Type *inner = t->data.reference.inner;
                                     // if (inner) fprintf(stderr, "DEBUG:   inner kind %d\n", inner->kind);
-                                    if (inner && inner->kind == TYPE_PRIMITIVE && (inner->data.primitive == PRIM_I8 || inner->data.primitive == PRIM_STR)) spec = 's';
+                                    if (codegen_is_string_struct(inner) || (inner && inner->kind == TYPE_PRIMITIVE && (inner->data.primitive == PRIM_I8 || inner->data.primitive == PRIM_STR))) spec = 's';
                                     else spec = 'p';
                                 } else if (t->kind == TYPE_POINTER) {
                                     Type *inner = t->data.pointer.inner;
@@ -886,7 +907,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     fprintf(out, "\"%s\"", fmt);
                     for (int i = 1; i < node->data.macro_call.arg_count; i++) {
                         fprintf(out, ", ");
-                        codegen_node_ext(node->data.macro_call.args[i], out, 1);
+                        codegen_print_arg(node->data.macro_call.args[i], out);
                     }
                     free(fmt);
                 } else if (node->data.macro_call.arg_count > 0) {
