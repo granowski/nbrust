@@ -81,7 +81,8 @@ static const char* map_type(const char* rust_type) {
     if (strcmp(rust_type, "bool") == 0) return "int";
     if (strcmp(rust_type, "f32") == 0) return "float";
     if (strcmp(rust_type, "f64") == 0) return "double";
-    if (strcmp(rust_type, "String") == 0 || strcmp(rust_type, "str") == 0 || strcmp(rust_type, "&str") == 0) return "char*";
+    if (strcmp(rust_type, "String") == 0) return "struct String";
+    if (strcmp(rust_type, "str") == 0 || strcmp(rust_type, "&str") == 0) return "char*";
     
     if (strncmp(rust_type, "dyn ", 4) == 0) {
         snprintf(buf, 512, "struct %s_object", rust_type + 4);

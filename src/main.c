@@ -256,10 +256,10 @@ int main(int argc, char **argv) {
                              (ast->type == AST_STRUCT_DECL && ast->data.struct_decl.generic_param_count > 0) ||
                              (ast->type == AST_ENUM_DECL && ast->data.enum_decl.generic_param_count > 0);
             if (!is_generic && ast->type != AST_STRUCT_DECL && ast->type != AST_ENUM_DECL) {
-                // Skip non-generic impl blocks for String that cause errors.
+                // Skip non-generic impl blocks for Vec that cause errors.
                 if (ast->type == AST_IMPL) {
                     const char *tname = ast->data.impl_block.struct_name;
-                    if (tname && (strcmp(tname, "String") == 0 || strcmp(tname, "Vec") == 0)) {
+                    if (tname && strcmp(tname, "Vec") == 0) {
                          continue;
                     }
                 }
@@ -454,6 +454,12 @@ static void maybe_inject_prelude(const char *path, const char *source) {
                         "        unsafe { *(self.data + self.len) = item };\n"
                         "        self.len = self.len + 1;\n"
                         "    }\n"
+                        "}\n");
+    if (strstr(source, "String") && !strstr(source, "struct String"))
+        strcat(prelude, "pub struct String { data: *mut u8, len: usize, cap: usize, }\n"
+                        "impl String {\n"
+                        "    pub fn from(s: &str) -> String { return String { data: 0 as *mut u8, len: 0, cap: 0 }; }\n"
+                        "    pub fn len(&self) -> usize { return self.len; }\n"
                         "}\n");
     if (prelude[0]) inject_prelude(prelude);
 }

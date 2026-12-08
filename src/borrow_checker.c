@@ -84,6 +84,7 @@ static void check_node(ASTNode *node) {
     
     switch (node->type) {
         case AST_VAR_DECL:
+            check_node(node->data.var_decl.init);
             if (node->data.var_decl.init && node->data.var_decl.init->type == AST_IDENT) {
                 const char *init_name = node->data.var_decl.init->data.ident.name;
                 VarState *v = find_var(init_name);
@@ -98,7 +99,6 @@ static void check_node(ASTNode *node) {
                 }
             }
             push_var(node->data.var_decl.name);
-            check_node(node->data.var_decl.init);
             break;
         case AST_IDENT: {
             VarState *v = find_var(node->data.ident.name);
