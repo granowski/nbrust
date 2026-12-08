@@ -84,23 +84,6 @@ impl<T, E> Result<T, E> {
     }
 }
 
-pub struct HashMap<K, V> {
-    // Stub
-    size: usize,
-}
-
-impl<K, V> HashMap<K, V> {
-    pub fn new() -> Self {
-        HashMap { size: 0 }
-    }
-    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-        Option::None
-    }
-    pub fn get(&self, k: K) -> Option<&V> {
-        Option::None
-    }
-}
-
 pub struct VecDeque<T> {
     // Stub
     vec: Vec<T>,

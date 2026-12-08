@@ -376,17 +376,28 @@ static char *substitute_type(const char *type, char **params, char **args, int c
             
             char *arg_tokens[10];
             int arg_idx = 0;
-            char *arg_copy = strdup(args_str);
-            char *token = strtok(arg_copy, ",");
-            while (token && arg_idx < 10) {
-                while (*token == ' ') token++;
-                arg_tokens[arg_idx++] = substitute_type(token, params, args, count);
-                token = strtok(NULL, ",");
+            int depth = 0;
+            const char *tok_start = args_str;
+            for (const char *c = args_str; arg_idx < 10; c++) {
+                if (*c == '<') depth++;
+                else if (*c == '>') depth--;
+                if ((*c == ',' && depth == 0) || *c == '\0') {
+                    while (*tok_start == ' ') tok_start++;
+                    const char *tok_end = c;
+                    while (tok_end > tok_start && tok_end[-1] == ' ') tok_end--;
+                    if (tok_end > tok_start) {
+                        char *token = strndup(tok_start, tok_end - tok_start);
+                        arg_tokens[arg_idx++] = substitute_type(token, params, args, count);
+                        free(token);
+                    }
+                    if (*c == '\0') break;
+                    tok_start = c + 1;
+                }
             }
             
             char *mangled = mangle_name(base, arg_tokens, arg_idx);
             for (int i = 0; i < arg_idx; i++) free(arg_tokens[i]);
-            free(arg_copy); free(type_copy);
+            free(type_copy);
             return mangled;
         }
         free(type_copy);
