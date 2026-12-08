@@ -147,6 +147,11 @@ int main(int argc, char **argv) {
             type_checker_run(node);
         }
     }
+    int spec_count = monomorphization_specialization_count();
+    for (int i = 0; i < spec_count; i++) {
+        ASTNode *spec = monomorphization_specialization_at(i);
+        if (spec && (spec->type == AST_STRUCT_DECL || spec->type == AST_ENUM_DECL)) type_checker_run(spec);
+    }
     for (int i = 0; i < all_node_count; i++) {
         ASTNode *node = all_nodes[i];
         if (node->type != AST_STRUCT_DECL && node->type != AST_ENUM_DECL) {
@@ -154,6 +159,10 @@ int main(int argc, char **argv) {
             fflush(stderr);
             type_checker_run(node);
         }
+    }
+    for (int i = 0; i < spec_count; i++) {
+        ASTNode *spec = monomorphization_specialization_at(i);
+        if (spec && spec->type != AST_STRUCT_DECL && spec->type != AST_ENUM_DECL) type_checker_run(spec);
     }
     fprintf(stderr, "Running borrow checker...\n");
     fflush(stderr);

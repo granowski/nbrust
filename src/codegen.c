@@ -176,6 +176,13 @@ static char* get_variant_tag(ASTNode *match_expr, char *variant_name) {
     return tag_buf;
 }
 
+static int is_struct_pattern(ASTNode *pattern, ASTNode *match_expr) {
+    if (pattern->type != AST_STRUCT_INIT || !match_expr->resolved_type) return 0;
+    struct Type *t = match_expr->resolved_type;
+    if (t->kind == TYPE_REFERENCE) t = t->data.reference.inner;
+    return t && t->kind == TYPE_STRUCT && strcmp(t->data.struct_type.name, pattern->data.struct_init.struct_name) == 0;
+}
+
 static void codegen_pattern_condition(ASTNode *pattern, const char *access_path, ASTNode *match_expr, FILE *out) {
     if (pattern->type == AST_IDENT) {
         if (strcmp(pattern->data.ident.name, "_") == 0 || strcmp(pattern->data.ident.name, "default") == 0) {
@@ -195,9 +202,23 @@ static void codegen_pattern_condition(ASTNode *pattern, const char *access_path,
             codegen_pattern_condition(pattern->data.pattern.or_patterns[i], access_path, match_expr, out);
         }
         fprintf(out, ")");
+    } else if (pattern->type == AST_LITERAL && pattern->data.literal.is_range) {
+        fprintf(out, "(%s >= %s && %s %s %s)", access_path, pattern->data.literal.value, access_path, pattern->data.literal.is_range == 2 ? "<=" : "<", pattern->data.literal.value2);
     } else if (pattern->type == AST_LITERAL || pattern->type == AST_BOOL_LITERAL || pattern->type == AST_STRING_LITERAL) {
         fprintf(out, "(%s == ", access_path);
         codegen_node_ext(pattern, out, 1);
+        fprintf(out, ")");
+    } else if (is_struct_pattern(pattern, match_expr)) {
+        fprintf(out, "(1");
+        for (int i = 0; i < pattern->data.struct_init.field_count; i++) {
+            ASTNode *field = pattern->data.struct_init.fields[i];
+            char *fname = (field->type == AST_FIELD_INIT) ? field->data.field_init.name : field->data.ident.name;
+            ASTNode *val = (field->type == AST_FIELD_INIT) ? field->data.field_init.value : field;
+            char nested_path[512];
+            snprintf(nested_path, sizeof(nested_path), "((struct %s*)(&(%s)))->%s", pattern->data.struct_init.struct_name, access_path, fname);
+            fprintf(out, " && ");
+            codegen_pattern_condition(val, nested_path, match_expr, out);
+        }
         fprintf(out, ")");
     } else if (pattern->type == AST_CALL || pattern->type == AST_STRUCT_INIT) {
         char *vname = (pattern->type == AST_CALL) ? pattern->data.call.name : pattern->data.struct_init.struct_name;
@@ -251,6 +272,15 @@ static void codegen_pattern_bindings(ASTNode *pattern, const char *access_path, 
             char nested_path[512];
             snprintf(nested_path, sizeof(nested_path), "((struct %s*)(&(%s)))->data.%s._%d", ename, access_path, variant_only, i);
             codegen_pattern_bindings(pattern->data.call.args[i], nested_path, match_expr, out);
+        }
+    } else if (is_struct_pattern(pattern, match_expr)) {
+        for (int i = 0; i < pattern->data.struct_init.field_count; i++) {
+            ASTNode *field = pattern->data.struct_init.fields[i];
+            char *fname = (field->type == AST_FIELD_INIT) ? field->data.field_init.name : field->data.ident.name;
+            ASTNode *val = (field->type == AST_FIELD_INIT) ? field->data.field_init.value : field;
+            char nested_path[512];
+            snprintf(nested_path, sizeof(nested_path), "((struct %s*)(&(%s)))->%s", pattern->data.struct_init.struct_name, access_path, fname);
+            codegen_pattern_bindings(val, nested_path, match_expr, out);
         }
     } else if (pattern->type == AST_STRUCT_INIT) {
         char *vname = pattern->data.struct_init.struct_name;
@@ -680,12 +710,18 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             fprintf(out, "/* use %s; */\n", node->data.use_stmt.path);
             break;
         case AST_MATCH: {
-            if (is_expr) fprintf(out, "({ auto _match_res = 0; ");
-            fprintf(out, "{\n    void* _match_tmp = &(");
-            codegen_node_ext(node->data.match_stmt.expr, out, 0);
-            fprintf(out, ");\n");
-
             struct Type *expr_type = node->data.match_stmt.expr->resolved_type;
+            int is_prim = expr_type && expr_type->kind == TYPE_PRIMITIVE;
+            if (is_expr) fprintf(out, "({ auto _match_res = 0; ");
+            if (is_prim) {
+                fprintf(out, "{\n    auto _match_tmp = (");
+                codegen_node_ext(node->data.match_stmt.expr, out, 0);
+                fprintf(out, ");\n");
+            } else {
+                fprintf(out, "{\n    void* _match_tmp = &(");
+                codegen_node_ext(node->data.match_stmt.expr, out, 0);
+                fprintf(out, ");\n");
+            }
             if (expr_type && expr_type->kind == TYPE_REFERENCE) expr_type = expr_type->data.reference.inner;
             char *ename = (expr_type && (expr_type->kind == TYPE_ENUM || expr_type->kind == TYPE_STRUCT)) ? (expr_type->kind == TYPE_ENUM ? expr_type->data.enum_type.name : expr_type->data.struct_type.name) : "void";
             if (ename && (strcmp(ename, "void") == 0 || strcmp(ename, "Option") == 0)) {
@@ -700,8 +736,16 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 else fprintf(out, " else if (");
 
                 char access_path[256];
-                snprintf(access_path, sizeof(access_path), "(*((struct %s*)_match_tmp))", ename);
+                if (is_prim) snprintf(access_path, sizeof(access_path), "_match_tmp");
+                else snprintf(access_path, sizeof(access_path), "(*((struct %s*)_match_tmp))", ename);
                 codegen_pattern_condition(pattern, access_path, node->data.match_stmt.expr, out);
+                if (arm->data.match_arm.guard_expr) {
+                    fprintf(out, " && ({\n");
+                    codegen_pattern_bindings(pattern, access_path, node->data.match_stmt.expr, out);
+                    fprintf(out, "            ");
+                    codegen_node_ext(arm->data.match_arm.guard_expr, out, 1);
+                    fprintf(out, "; })");
+                }
                 fprintf(out, ") {\n");
 
                 codegen_pattern_bindings(pattern, access_path, node->data.match_stmt.expr, out);
@@ -734,7 +778,8 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             break;
         case AST_MACRO_CALL:
             if (strcmp(node->data.macro_call.name, "println") == 0 || strcmp(node->data.macro_call.name, "print") == 0) {
-                fprintf(out, "printf(");
+                int is_println = strcmp(node->data.macro_call.name, "println") == 0;
+                fprintf(out, (is_expr && is_println) ? "(printf(" : "printf(");
                 if (node->data.macro_call.arg_count > 0 && (node->data.macro_call.args[0]->type == AST_STRING_LITERAL || node->data.macro_call.args[0]->type == AST_LITERAL)) {
                     char *fmt_val = (node->data.macro_call.args[0]->type == AST_STRING_LITERAL) ? node->data.macro_call.args[0]->data.string_literal.value : node->data.macro_call.args[0]->data.literal.value;
                     char *fmt = strdup(fmt_val);
@@ -823,7 +868,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     }
                 }
                 fprintf(out, ")");
-                if (strcmp(node->data.macro_call.name, "println") == 0) fprintf(out, "; printf(\"\\n\")");
+                if (is_println) fprintf(out, is_expr ? ", printf(\"\\n\"))" : "; printf(\"\\n\")");
             } else if (strcmp(node->data.macro_call.name, "panic") == 0) {
                 fprintf(out, "fprintf(stderr, \"panicked at '");
                 if (node->data.macro_call.arg_count > 0 && node->data.macro_call.args[0]->type == AST_STRING_LITERAL) {
@@ -846,7 +891,11 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     fprintf(out, "extern %s %s(", map_type(item->data.func.return_type), item->data.func.name);
                     for (int j = 0; j < item->data.func.param_count; j++) {
                         ASTNode *param = item->data.func.params[j];
-                        fprintf(out, "%s %s", map_type(param->data.param.type_name), param->data.param.name);
+                        const char *ptype = map_type(param->data.param.type_name);
+                        if (strcmp(ptype, "char*") == 0)
+                            fprintf(out, "const char* %s", param->data.param.name);
+                        else
+                            fprintf(out, "%s %s", ptype, param->data.param.name);
                         if (j < item->data.func.param_count - 1) fprintf(out, ", ");
                     }
                     fprintf(out, ");\n");
@@ -1090,7 +1139,8 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     fprintf(out, ")");
                 }
             } else {
-                fprintf(out, "(%s", node->data.unop.op);
+                const char *unop_str = strncmp(node->data.unop.op, "&mut", 4) == 0 ? "&" : node->data.unop.op;
+                fprintf(out, "(%s", unop_str);
                 codegen_node_ext(node->data.unop.expr, out, 1);
                 fprintf(out, ")");
             }

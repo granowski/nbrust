@@ -206,8 +206,16 @@ static Type *check_node(ASTNode *node) {
         case AST_FUNC: {
             Type *ret_t = parse_type_string(node->data.func.return_type);
             Type **params = malloc(sizeof(Type*) * node->data.func.param_count);
+            const char *self_owner = (current_table && !current_table->is_block) ? current_table->name : NULL;
             for (int i = 0; i < node->data.func.param_count; i++) {
-                params[i] = parse_type_string(node->data.func.params[i]->data.param.type_name);
+                const char *ptn = node->data.func.params[i]->data.param.type_name;
+                if (self_owner && ptn && strcmp(ptn, "Self") == 0) {
+                    params[i] = type_struct(self_owner);
+                } else if (self_owner && ptn && (strcmp(ptn, "&Self") == 0 || strcmp(ptn, "&mut Self") == 0)) {
+                    params[i] = type_reference(type_struct(self_owner), ptn[1] == 'm');
+                } else {
+                    params[i] = parse_type_string(ptn);
+                }
                 node->data.func.params[i]->resolved_type = params[i];
             }
             Type *func_t = type_function(ret_t, params, node->data.func.param_count);
@@ -357,6 +365,26 @@ static Type *check_node(ASTNode *node) {
             else result = type_primitive(PRIM_VOID);
             break;
         }
+        case AST_FIELD_ACCESS: {
+            Type *recv_t = check_node(node->data.field_access.receiver);
+            Type *base_t = recv_t;
+            if (base_t && base_t->kind == TYPE_REFERENCE) base_t = base_t->data.reference.inner;
+            else if (base_t && base_t->kind == TYPE_POINTER) base_t = base_t->data.pointer.inner;
+            if (base_t && base_t->kind == TYPE_STRUCT) {
+                Symbol *s = symbol_table_lookup(current_table, base_t->data.struct_type.name);
+                if (!s) {
+                    SymbolTable *t = current_table;
+                    while (t->parent) t = t->parent;
+                    s = symbol_table_lookup(t, base_t->data.struct_type.name);
+                }
+                if (s && s->scope) {
+                    Symbol *f = symbol_table_lookup(s->scope, node->data.field_access.field_name);
+                    if (f && f->type) result = f->type;
+                }
+            }
+            node->resolved_type = result;
+            break;
+        }
         case AST_METHOD_CALL: {
             Type *receiver_t = check_node(node->data.method_call.receiver);
             // Ensure receiver IDENT has the same type
@@ -432,6 +460,12 @@ static Type *check_node(ASTNode *node) {
             SymbolTable *struct_scope = symbol_table_new(current_table, node->data.struct_decl.name);
             Symbol *s = symbol_table_lookup(current_table, node->data.struct_decl.name);
             if (s) s->scope = struct_scope;
+            for (int i = 0; i < node->data.struct_decl.field_count; i++) {
+                ASTNode *field = node->data.struct_decl.fields[i];
+                if (field && field->type == AST_PARAM && field->data.param.name) {
+                    symbol_table_insert(struct_scope, field->data.param.name, parse_type_string(field->data.param.type_name));
+                }
+            }
 
             result = type_primitive(PRIM_VOID);
             break;
@@ -618,6 +652,9 @@ static Type *check_node(ASTNode *node) {
             result = type_primitive(PRIM_VOID); // Or something else
             break;
         }
+        case AST_MACRO_CALL:
+            for (int i = 0; i < node->data.macro_call.arg_count; i++) check_node(node->data.macro_call.args[i]);
+            break;
         default:
             result = type_primitive(PRIM_VOID);
             break;

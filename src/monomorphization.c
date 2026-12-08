@@ -222,6 +222,45 @@ static char *mangle_name(const char *base, char **args, int count) {
 
 static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int count);
 
+static char *replace_all_occurrences(const char *src, const char *needle, const char *repl) {
+    size_t nlen = strlen(needle);
+    size_t rlen = strlen(repl);
+    size_t hits = 0;
+    for (const char *p = src; (p = strstr(p, needle)); p += nlen) hits++;
+    char *out = malloc(strlen(src) - hits * nlen + hits * rlen + 1);
+    char *dst = out;
+    const char *p = src;
+    const char *q;
+    while ((q = strstr(p, needle))) {
+        memcpy(dst, p, q - p);
+        dst += q - p;
+        memcpy(dst, repl, rlen);
+        dst += rlen;
+        p = q + nlen;
+    }
+    strcpy(dst, p);
+    return out;
+}
+
+static char *ret_enum_base = NULL;
+static char *ret_enum_mangled = NULL;
+
+static void retarget_variant_call(ASTNode *init, ASTNode *enum_decl, const char *mangled) {
+    if (!init || init->type != AST_CALL || !init->data.call.name || !enum_decl || enum_decl->type != AST_ENUM_DECL) return;
+    char *underscore = strrchr(init->data.call.name, '_');
+    if (!underscore) return;
+    char *variant = underscore + 1;
+    for (int i = 0; i < enum_decl->data.enum_decl.variant_count; i++) {
+        if (strcmp(enum_decl->data.enum_decl.variants[i]->data.enum_variant.name, variant) == 0) {
+            char *new_call_name = malloc(strlen(mangled) + 1 + strlen(variant) + 1);
+            sprintf(new_call_name, "%s_%s", mangled, variant);
+            free(init->data.call.name);
+            init->data.call.name = new_call_name;
+            return;
+        }
+    }
+}
+
 static char *substitute_type(const char *type, char **params, char **args, int count) {
     if (!type) return NULL;
     
@@ -281,57 +320,17 @@ static char *substitute_type(const char *type, char **params, char **args, int c
         // Try params first
         for (int i = 0; i < count; i++) {
             if (params[i] && (strcmp(params[i], "Self") == 0 || strcmp(params[i], "self") == 0)) {
-                char *p;
-                while ((p = strstr(res, "Self"))) {
-                    int pos = p - res;
-                    int mangled_len = strlen(args[i]);
-                    char *new_res = malloc(strlen(res) - 4 + mangled_len + 1);
-                    strncpy(new_res, res, pos);
-                    strcpy(new_res + pos, args[i]);
-                    strcpy(new_res + pos + mangled_len, p + 4);
-                    free(res);
-                    res = new_res;
-                    replaced = 1;
-                }
-                while ((p = strstr(res, "self"))) {
-                    int pos = p - res;
-                    int mangled_len = strlen(args[i]);
-                    char *new_res = malloc(strlen(res) - 4 + mangled_len + 1);
-                    strncpy(new_res, res, pos);
-                    strcpy(new_res + pos, args[i]);
-                    strcpy(new_res + pos + mangled_len, p + 4);
-                    free(res);
-                    res = new_res;
-                    replaced = 1;
-                }
+                res = replace_all_occurrences(res, "Self", args[i]);
+                res = replace_all_occurrences(res, "self", args[i]);
+                replaced = 1;
             }
         }
         
         // Fallback to current_specialization_mangled
         if (!replaced && current_specialization_mangled) {
-            char *p;
-            while ((p = strstr(res, "Self"))) {
-                int pos = p - res;
-                int mangled_len = strlen(current_specialization_mangled);
-                char *new_res = malloc(strlen(res) - 4 + mangled_len + 1);
-                strncpy(new_res, res, pos);
-                strcpy(new_res + pos, current_specialization_mangled);
-                strcpy(new_res + pos + mangled_len, p + 4);
-                free(res);
-                res = new_res;
-                replaced = 1;
-            }
-            while ((p = strstr(res, "self"))) {
-                int pos = p - res;
-                int mangled_len = strlen(current_specialization_mangled);
-                char *new_res = malloc(strlen(res) - 4 + mangled_len + 1);
-                strncpy(new_res, res, pos);
-                strcpy(new_res + pos, current_specialization_mangled);
-                strcpy(new_res + pos + mangled_len, p + 4);
-                free(res);
-                res = new_res;
-                replaced = 1;
-            }
+            res = replace_all_occurrences(res, "Self", current_specialization_mangled);
+            res = replace_all_occurrences(res, "self", current_specialization_mangled);
+            replaced = 1;
         }
         
         // Post-process to replace :: with _ in substituted types
@@ -707,6 +706,10 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
             if (node->data.func.generic_param_count > 0) {
                  // Wait for call site to specialize
             } else {
+                 char *saved_ret_base = ret_enum_base;
+                 char *saved_ret_mangled = ret_enum_mangled;
+                 ret_enum_base = NULL;
+                 ret_enum_mangled = NULL;
                  // Handle return type specialization for non-generic functions
                  if (node->data.func.return_type && strchr(node->data.func.return_type, '<')) {
                     char *type_name = strdup(node->data.func.return_type);
@@ -739,6 +742,8 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
                             }
                         }
                         free(node->data.func.return_type); node->data.func.return_type = strdup(mangled);
+                        ret_enum_base = strdup(base);
+                        ret_enum_mangled = strdup(mangled);
                         for (int i = 0; i < idx; i++) free(new_args[i]);
                         free(new_args); free(arg_copy);
                         free(mangled);
@@ -748,6 +753,10 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
 
                  for (int i = 0; i < node->data.func.param_count; i++) walk_and_specialize(node->data.func.params[i], params, args, count);
                  walk_and_specialize(node->data.func.body, params, args, count);
+                 free(ret_enum_base);
+                 free(ret_enum_mangled);
+                 ret_enum_base = saved_ret_base;
+                 ret_enum_mangled = saved_ret_mangled;
             }
             break;
         case AST_CALL:
@@ -768,6 +777,18 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
                         if (is_specialized(node->data.call.name)) {
                              free(name_copy);
                              goto done_call;
+                        }
+                        {
+                            int resolved = 0;
+                            for (char *u = strchr(node->data.call.name, '_'); u && !resolved; u = strchr(u + 1, '_')) {
+                                char *pfx = strndup(node->data.call.name, u - node->data.call.name);
+                                if (is_specialized(pfx)) resolved = 1;
+                                free(pfx);
+                            }
+                            if (resolved) {
+                                free(name_copy);
+                                goto done_call;
+                            }
                         }
 
                         sep = strchr(name_copy, '_');
@@ -896,12 +917,13 @@ done_call:;
                 walk_and_specialize(node->data.var_decl.init, params, args, count);
             }
             if (node->data.var_decl.type_name) {
+                char *orig_type = strdup(node->data.var_decl.type_name);
                 char *new_type = substitute_type(node->data.var_decl.type_name, params, args, count);
                 free(node->data.var_decl.type_name);
                 node->data.var_decl.type_name = new_type;
                 
-                if (strchr(node->data.var_decl.type_name, '<')) {
-                    char *type_name = strdup(node->data.var_decl.type_name);
+                if (strchr(orig_type, '<')) {
+                    char *type_name = strdup(orig_type);
                     char *lt = strchr(type_name, '<'); char *gt = strrchr(type_name, '>');
                     if (lt && gt) {
                         *lt = '\0'; *gt = '\0';
@@ -939,21 +961,7 @@ done_call:;
                         }
                         
                         // If the init is a call to a variant of this enum, mangle it too
-                        if (node->data.var_decl.init && node->data.var_decl.init->type == AST_CALL && node->data.var_decl.init->data.call.name) {
-                            char *call_name = node->data.var_decl.init->data.call.name;
-                            char *underscore = strrchr(call_name, '_');
-                            if (underscore) {
-                                char *vbase = strndup(call_name, underscore - call_name);
-                                if (strcmp(vbase, base) == 0 && strstr(call_name, mangled) == NULL) {
-                                    char *variant = underscore + 1;
-                                    char *new_call_name = malloc(strlen(mangled) + 2 + strlen(variant) + 1);
-                                    sprintf(new_call_name, "%s_%s", mangled, variant);
-                                    free(node->data.var_decl.init->data.call.name);
-                                    node->data.var_decl.init->data.call.name = new_call_name;
-                                }
-                                free(vbase);
-                            }
-                        }
+                        retarget_variant_call(node->data.var_decl.init, monomorphization_lookup(base), mangled);
 
                         if (node->data.var_decl.type_name) { free(node->data.var_decl.type_name); }
                         node->data.var_decl.type_name = strdup(mangled);
@@ -1187,7 +1195,7 @@ done_call:;
                  if (tname) {
                       char *old_mname = node->data.method_call.method_name;
                       // Only mangle if not already mangled
-                      if (old_mname && !is_already_specialized(old_mname)) {
+                      if (old_mname && !is_already_specialized(old_mname) && strncmp(old_mname, tname, strlen(tname)) != 0) {
                            char *new_mname = malloc(strlen(tname) + 1 + strlen(old_mname) + 1);
                            sprintf(new_mname, "%s_%s", tname, old_mname);
                            node->data.method_call.method_name = new_mname;
@@ -1307,6 +1315,7 @@ done_call:;
             break;
         case AST_RETURN:
             walk_and_specialize(node->data.ret_stmt.value, params, args, count);
+            if (ret_enum_base && node->data.ret_stmt.value) retarget_variant_call(node->data.ret_stmt.value, monomorphization_lookup(ret_enum_base), ret_enum_mangled);
             break;
         case AST_PARAM:
             if (node->data.param.type_name) {
@@ -1433,6 +1442,20 @@ void monomorphization_run(ASTNode *root) {
     if (!root) return;
     walk_and_specialize(root, NULL, NULL, 0);
 }
+
+int monomorphization_specialization_count(void) {
+    int n = 0;
+    for (SpecializationNode *c = specializations; c; c = c->next) n++;
+    return n;
+}
+
+ASTNode *monomorphization_specialization_at(int index) {
+    int i = 0;
+    for (SpecializationNode *c = specializations; c; c = c->next, i++) {
+        if (i == index) return c->node;
+    }
+    return NULL;
+}
 void monomorphization_emit_forwards(FILE *out, Target target) {
     SpecializationNode *fwd_curr = specializations;
     while (fwd_curr) {
@@ -1463,11 +1486,21 @@ void monomorphization_emit_enum_tags(FILE *out, Target target) {
     }
 }
 
+static int has_unresolved_token(const char *name) {
+    char *copy = strdup(name);
+    int bad = 0;
+    for (char *tok = strtok(copy, "_"); tok && !bad; tok = strtok(NULL, "_")) {
+        if (strcmp(tok, "T") == 0 || strcmp(tok, "V") == 0 || strcmp(tok, "mut") == 0 || strcmp(tok, "Self") == 0) bad = 1;
+    }
+    free(copy);
+    return bad;
+}
+
 void monomorphization_emit_type_bodies(FILE *out, Target target) {
     SpecializationNode *type_curr = specializations;
     while (type_curr) {
         if (type_curr->node->type == AST_STRUCT_DECL || type_curr->node->type == AST_ENUM_DECL) {
-            if (strstr(type_curr->mangled_name, "String") || strstr(type_curr->mangled_name, "char*") || strstr(type_curr->mangled_name, "mut") || strstr(type_curr->mangled_name, "T") || strstr(type_curr->mangled_name, "V") || strstr(type_curr->mangled_name, "Self_Item")) {
+            if (strstr(type_curr->mangled_name, "String") || strstr(type_curr->mangled_name, "char*") || strstr(type_curr->mangled_name, "Self_Item") || has_unresolved_token(type_curr->mangled_name)) {
                  type_curr = type_curr->next;
                  continue;
             }

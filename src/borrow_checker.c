@@ -1,4 +1,5 @@
 #include "borrow_checker.h"
+#include "types.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,8 +89,10 @@ static void check_node(ASTNode *node) {
                 VarState *v = find_var(init_name);
                 int is_mut_borrowed = 0;
                 int borrow_count = count_borrows(init_name, &is_mut_borrowed);
+                struct Type *init_t = node->data.var_decl.init->resolved_type;
+                int is_copy = init_t && (init_t->kind == TYPE_PRIMITIVE || init_t->kind == TYPE_REFERENCE);
                 if (v && !borrow_count && !is_mut_borrowed) {
-                    v->is_moved = 1;
+                    if (!is_copy) v->is_moved = 1;
                 } else if (v) {
                     fprintf(stderr, "Borrow check error at %d:%d: cannot move '%s' because it is borrowed\n", node->line, node->col, init_name);
                 }
