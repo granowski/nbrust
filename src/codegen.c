@@ -11,6 +11,9 @@ static struct SymbolTable *current_table = NULL;
 
 static char current_impl_struct[256] = "";
 
+// Set by a function body emitter for the next node: 1 means this node is the tail of a value-returning body.
+static int codegen_tail_ret = 0;
+
 static const char* map_type(const char* rust_type) {
     if (!rust_type) return "int";
     // fprintf(stderr, "DEBUG: map_type('%s')\n", rust_type);
@@ -307,8 +310,27 @@ static void codegen_node(ASTNode *node, FILE *out) {
     codegen_node_ext(node, out, 0);
 }
 
+static int codegen_returns_value(ASTNode *func) {
+    return func->data.func.return_type && strcmp(func->data.func.return_type, "void") != 0 && strcmp(func->data.func.return_type, "()") != 0;
+}
+
+static void codegen_branch(ASTNode *branch, FILE *out, int is_tail) {
+    if (!is_tail) {
+        codegen_node_ext(branch, out, 0);
+    } else if (branch->type == AST_BLOCK || branch->type == AST_IF || branch->type == AST_MATCH || branch->type == AST_RETURN) {
+        codegen_tail_ret = 1;
+        codegen_node_ext(branch, out, 0);
+    } else {
+        fprintf(out, "{ return ");
+        codegen_node_ext(branch, out, 1);
+        fprintf(out, "; }\n");
+    }
+}
+
 static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
     if (!node) return;
+    int is_tail = codegen_tail_ret;
+    codegen_tail_ret = 0;
 
     struct SymbolTable *old_table_inner = current_table;
     if (node->scope) current_table = node->scope;
@@ -346,6 +368,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 if (i < node->data.func.param_count - 1) fprintf(out, ", ");
             }
             fprintf(out, ") ");
+            codegen_tail_ret = codegen_returns_value(node);
             codegen_node_ext(node->data.func.body, out, 0); // Functions use standard blocks
             if (strcmp(node->data.func.name, "main") == 0) fprintf(out, " { return 0; }");
             fprintf(out, "\n");
@@ -367,6 +390,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                         if (j < method->data.func.param_count - 1) fprintf(out, ", ");
                     }
                     fprintf(out, ") ");
+                    codegen_tail_ret = codegen_returns_value(method);
                     codegen_node_ext(method->data.func.body, out, 0);
                     fprintf(out, "\n");
                     
@@ -571,7 +595,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     char *underscore = strchr(enum_part, '_');
                     *underscore = '\0';
                     Symbol *s = symbol_table_lookup(current_table, enum_part);
-                    if (s && s->type && (s->type->kind == TYPE_ENUM || s->type->kind == TYPE_STRUCT)) { // Likely an enum or struct
+                    if (s && s->type && s->type->kind == TYPE_ENUM) { // Likely an enum
                          is_enum_variant = 1;
                     }
                     free(enum_part);
@@ -672,6 +696,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                         if (j < m->data.func.param_count - 1) fprintf(out, ", ");
                     }
                     fprintf(out, ") ");
+                    codegen_tail_ret = codegen_returns_value(m);
                     codegen_node_ext(m->data.func.body, out, 0);
                     fprintf(out, "\n");
                     
@@ -751,7 +776,9 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 codegen_pattern_bindings(pattern, access_path, node->data.match_stmt.expr, out);
 
                 if (is_expr) fprintf(out, "            _match_res = ");
-                if (is_expr && arm->data.match_arm.body->type == AST_BLOCK) {
+                if (is_tail && !is_expr) {
+                    codegen_branch(arm->data.match_arm.body, out, 1);
+                } else if (is_expr && arm->data.match_arm.body->type == AST_BLOCK) {
                     fprintf(out, "({ ");
                     codegen_node_ext(arm->data.match_arm.body, out, is_expr);
                     fprintf(out, "; });");
@@ -763,7 +790,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 if (is_expr) fprintf(out, "\n        }");
                 else fprintf(out, "\n    }");
             }
-            if (is_expr) fprintf(out, " _match_res; })");
+            if (is_expr) fprintf(out, "\n} _match_res; })");
             else fprintf(out, "\n}");
             break;
         }
@@ -925,8 +952,8 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 int last = (j == node->data.block.count - 1);
                 int stmt_is_expr = is_expr && last;
                 
-                if (last && !is_expr && current_impl_struct[0] != '\0') {
-                    // Possible return value of a method
+                if (last && !is_expr && is_tail) {
+                    // Tail expression of a value-returning function body
                     if (stmt->type == AST_BINOP || 
                         stmt->type == AST_IDENT ||
                         stmt->type == AST_LITERAL ||
@@ -935,15 +962,14 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                         stmt->type == AST_FIELD_ACCESS ||
                         stmt->type == AST_UNOP ||
                         stmt->type == AST_STRUCT_INIT ||
-                        stmt->type == AST_IF ||
-                        stmt->type == AST_MATCH ||
                         stmt->type == AST_MACRO_CALL) {
                         fprintf(out, "    return ");
                         codegen_node_ext(stmt, out, 1);
                         fprintf(out, ";\n");
                         continue;
-                    } else if (stmt->type == AST_BLOCK) {
-                        codegen_node_ext(stmt, out, 0); // Already handles return
+                    } else if (stmt->type == AST_BLOCK || stmt->type == AST_IF || stmt->type == AST_MATCH) {
+                        codegen_tail_ret = 1;
+                        codegen_node_ext(stmt, out, 0); // Statement form; each branch returns
                         continue;
                     }
                 }
@@ -971,6 +997,8 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 } else if (stmt->type == AST_IF || stmt->type == AST_MATCH || stmt->type == AST_BLOCK) {
                     if (is_expr) fprintf(out, "; ");
                     else fprintf(out, "\n");
+                } else if (is_expr && stmt->type != AST_VAR_DECL && stmt->type != AST_RETURN) {
+                    fprintf(out, "; ");
                 }
             }
             if (is_expr) fprintf(out, " })");
@@ -1128,15 +1156,15 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
         case AST_UNOP:
             if (strcmp(node->data.unop.op, "*") == 0) {
                 if (node->data.unop.expr->resolved_type && (node->data.unop.expr->resolved_type->kind == TYPE_POINTER || node->data.unop.expr->resolved_type->kind == TYPE_REFERENCE)) {
-                     fprintf(out, "(*(%s*)", map_type(type_to_string(node->data.unop.expr->resolved_type->data.pointer.inner)));
+                     fprintf(out, "(*(%s*)(", map_type(type_to_string(node->data.unop.expr->resolved_type->data.pointer.inner)));
                      codegen_node_ext(node->data.unop.expr, out, 1);
-                     fprintf(out, ")");
+                     fprintf(out, "))");
                 } else if (node->data.unop.expr->type == AST_IDENT) {
                     fprintf(out, "(*(int*)%s)", node->data.unop.expr->data.ident.name); // Heuristic for Box deref
                 } else {
-                    fprintf(out, "(*");
+                    fprintf(out, "(*(");
                     codegen_node_ext(node->data.unop.expr, out, 1);
-                    fprintf(out, ")");
+                    fprintf(out, "))");
                 }
             } else {
                 const char *unop_str = strncmp(node->data.unop.op, "&mut", 4) == 0 ? "&" : node->data.unop.op;
@@ -1180,17 +1208,11 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 fprintf(out, "    if (");
                 codegen_node_ext(node->data.if_stmt.condition, out, 1);
                 fprintf(out, ") ");
-
-                int branch_is_expr = (current_impl_struct[0] != '\0');
-                if (branch_is_expr) fprintf(out, "{ return ");
-                codegen_node_ext(node->data.if_stmt.then_branch, out, branch_is_expr);
-                if (branch_is_expr) fprintf(out, "; }\n");
+                codegen_branch(node->data.if_stmt.then_branch, out, is_tail);
 
                 if (node->data.if_stmt.else_branch) {
                     fprintf(out, " else ");
-                    if (branch_is_expr) fprintf(out, "{ return ");
-                    codegen_node_ext(node->data.if_stmt.else_branch, out, branch_is_expr);
-                    if (branch_is_expr) fprintf(out, "; }\n");
+                    codegen_branch(node->data.if_stmt.else_branch, out, is_tail);
                 }
             }
             break;
