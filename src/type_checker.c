@@ -422,13 +422,14 @@ static Type *check_node(ASTNode *node) {
             else if (receiver_t->kind == TYPE_POINTER) inner_t = receiver_t->data.pointer.inner;
             
             result = type_primitive(PRIM_I32); // Default
-            if (inner_t && inner_t->kind == TYPE_STRUCT) {
-                Symbol *s = symbol_table_lookup(current_table, inner_t->data.struct_type.name);
+            if (inner_t && (inner_t->kind == TYPE_STRUCT || inner_t->kind == TYPE_ENUM)) {
+                const char *owner_name = inner_t->kind == TYPE_STRUCT ? inner_t->data.struct_type.name : inner_t->data.enum_type.name;
+                Symbol *s = symbol_table_lookup(current_table, owner_name);
                 if (!s) {
                     // Try global table
                     SymbolTable *t = current_table;
                     while (t->parent) t = t->parent;
-                    s = symbol_table_lookup(t, inner_t->data.struct_type.name);
+                    s = symbol_table_lookup(t, owner_name);
                 }
                 if (s && s->scope) {
                     Symbol *m = symbol_table_lookup(s->scope, node->data.method_call.method_name);
