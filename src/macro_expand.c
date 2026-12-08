@@ -495,6 +495,9 @@ static void expand_node(ASTNode **node_ptr) {
         case AST_MATCH_ARM:
             expand_node(&node->data.match_arm.body);
             break;
+        case AST_VAR_DECL:
+            if (node->data.var_decl.init) expand_node(&node->data.var_decl.init);
+            break;
         case AST_MOD:
             if (node->data.module.body) expand_node(&node->data.module.body);
             break;
