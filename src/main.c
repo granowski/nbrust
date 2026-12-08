@@ -411,6 +411,34 @@ int main(int argc, char **argv) {
     return 0;
 }
 
+static int prelude_checked = 0;
+
+static void inject_prelude(const char *text) {
+    Lexer l;
+    lexer_init(&l, text);
+    Parser p;
+    parser_init(&p, &l);
+    while (p.current.type != TOKEN_EOF) {
+        if (p.current.type == TOKEN_ENUM) add_node(parse_enum(&p));
+        else {
+            p.current = p.next;
+            p.next = lexer_next_token(p.lexer);
+        }
+    }
+}
+
+static void maybe_inject_prelude(const char *path, const char *source) {
+    if (prelude_checked) return;
+    prelude_checked = 1;
+    if (strstr(path, "std/src/") || strstr(source, "extern crate std")) return;
+    char prelude[512] = "";
+    if (strstr(source, "Option") && !strstr(source, "enum Option"))
+        strcat(prelude, "enum Option<T> { Some(T), None, }\n");
+    if (strstr(source, "Result") && !strstr(source, "enum Result"))
+        strcat(prelude, "enum Result<T, E> { Ok(T), Err(E), }\n");
+    if (prelude[0]) inject_prelude(prelude);
+}
+
 static void process_file(const char *path, Target target) {
     //fprintf(stderr, "Processing file: %s\n", path);
     fflush(stderr);
@@ -441,6 +469,8 @@ static void process_file(const char *path, Target target) {
     fread(source, 1, len, f);
     source[len] = '\0';
     fclose(f);
+
+    maybe_inject_prelude(path, source);
 
     Lexer l;
     lexer_init(&l, source);

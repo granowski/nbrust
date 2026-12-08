@@ -247,7 +247,8 @@ static char *ret_enum_mangled = NULL;
 
 static void retarget_variant_call(ASTNode *init, ASTNode *enum_decl, const char *mangled) {
     if (!init || init->type != AST_CALL || !init->data.call.name || !enum_decl || enum_decl->type != AST_ENUM_DECL) return;
-    char *underscore = strrchr(init->data.call.name, '_');
+    char *colons = strstr(init->data.call.name, "::");
+    char *underscore = colons ? colons + 1 : strrchr(init->data.call.name, '_');
     if (!underscore) return;
     char *variant = underscore + 1;
     for (int i = 0; i < enum_decl->data.enum_decl.variant_count; i++) {
