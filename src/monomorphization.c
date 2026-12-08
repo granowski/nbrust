@@ -803,6 +803,7 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
                                 current_specialization_mangled = mangled;
                                 ASTNode *specialized = specialize_node(generic, (generic->type == AST_STRUCT_DECL) ? generic->data.struct_decl.generic_params : generic->data.enum_decl.generic_params, new_args, arg_count);
                                 register_specialization(mangled, specialized);
+                                specialize_methods(base, mangled, (generic->type == AST_STRUCT_DECL) ? generic->data.struct_decl.generic_params : generic->data.enum_decl.generic_params, new_args, arg_count);
                                 current_specialization_mangled = old_m;
                             }
                         }
