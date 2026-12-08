@@ -356,6 +356,10 @@ static void codegen_branch(ASTNode *branch, FILE *out, int is_tail) {
     } else if (branch->type == AST_BLOCK || branch->type == AST_IF || branch->type == AST_MATCH || branch->type == AST_RETURN) {
         codegen_tail_ret = 1;
         codegen_node_ext(branch, out, 0);
+    } else if (branch->type == AST_CALL && strcmp(branch->data.call.name, "panic") == 0) {
+        fprintf(out, "{ ");
+        codegen_node_ext(branch, out, 1);
+        fprintf(out, "; __builtin_unreachable(); }\n");
     } else {
         fprintf(out, "{ return ");
         codegen_node_ext(branch, out, 1);
@@ -1304,7 +1308,13 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             break;
         }
         case AST_RETURN:
-            if (node->data.ret_stmt.value) {
+            if (node->data.ret_stmt.value && node->data.ret_stmt.value->type == AST_CALL &&
+                strcmp(node->data.ret_stmt.value->data.call.name, "panic") == 0) {
+                if (is_expr) fprintf(out, "({ ");
+                else fprintf(out, "    ");
+                codegen_node_ext(node->data.ret_stmt.value, out, 1);
+                fprintf(out, "; __builtin_unreachable();%s", is_expr ? " })" : "\n");
+            } else if (node->data.ret_stmt.value) {
                 if (is_expr) fprintf(out, "({ return ");
                 else fprintf(out, "    return ");
                 codegen_node_ext(node->data.ret_stmt.value, out, 1);
