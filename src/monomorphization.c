@@ -124,17 +124,9 @@ static void specialize_methods(const char *base, const char *mangled, char **par
                 for (int i = 0; i < curr->node->data.impl_block.method_count; i++) {
                     ASTNode *generic_method = curr->node->data.impl_block.methods[i];
                     ASTNode *method = specialize_node(generic_method, nparams, nargs, ncount);
-                    if (method->type == AST_FUNC && method->data.func.name) {
-                        char *old_mname = method->data.func.name;
-                        char *new_mname;
-                        if (strstr(old_mname, mangled) == old_mname) {
-                             // Already mangled correctly
-                             new_mname = strdup(old_mname);
-                        } else {
-                            char *new_mname_buf = malloc(strlen(mangled) + 2 + strlen(old_mname) + 1);
-                            sprintf(new_mname_buf, "%s_%s", mangled, old_mname);
-                            new_mname = new_mname_buf;
-                        }
+                    if (method->type == AST_FUNC && generic_method->type == AST_FUNC && generic_method->data.func.name) {
+                        char *new_mname = malloc(strlen(mangled) + 2 + strlen(generic_method->data.func.name) + 1);
+                        sprintf(new_mname, "%s_%s", mangled, generic_method->data.func.name);
                         if (method->data.func.name) free(method->data.func.name);
                         method->data.func.name = new_mname;
                         register_specialization(method->data.func.name, method);
@@ -161,18 +153,10 @@ static void specialize_methods(const char *base, const char *mangled, char **par
                 
                 for (int i = 0; i < curr->node->data.trait_impl.method_count; i++) {
                     ASTNode *generic_method = curr->node->data.trait_impl.methods[i];
-                    // fprintf(stderr, "DEBUG: specializing trait method '%s' for %s\n", generic_method->data.func.name, mangled);
                     ASTNode *method = specialize_node(generic_method, nparams, nargs, ncount);
-                    if (method->type == AST_FUNC && method->data.func.name) {
-                        char *old_mname = method->data.func.name;
-                        char *new_mname;
-                        if (strstr(old_mname, mangled) == old_mname) {
-                             new_mname = strdup(old_mname);
-                        } else {
-                            char *new_mname_buf = malloc(strlen(mangled) + 2 + strlen(old_mname) + 1);
-                            sprintf(new_mname_buf, "%s_%s", mangled, old_mname);
-                            new_mname = new_mname_buf;
-                        }
+                    if (method->type == AST_FUNC && generic_method->type == AST_FUNC && generic_method->data.func.name) {
+                        char *new_mname = malloc(strlen(mangled) + 2 + strlen(generic_method->data.func.name) + 1);
+                        sprintf(new_mname, "%s_%s", mangled, generic_method->data.func.name);
                         if (method->data.func.name) free(method->data.func.name);
                         method->data.func.name = new_mname;
                         register_specialization(method->data.func.name, method);

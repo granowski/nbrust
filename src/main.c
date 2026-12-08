@@ -443,6 +443,7 @@ static void maybe_inject_prelude(const char *path, const char *source) {
                         "impl<T> Vec<T> {\n"
                         "    pub fn new() -> Vec<T> { Vec { data: 0 as *mut T, len: 0, cap: 0 } }\n"
                         "    pub fn len(&self) -> usize { self.len }\n"
+                        "    pub fn index(&self, i: usize) -> T { return unsafe { *(self.data + i) }; }\n"
                         "    pub fn push(&mut self, item: T) {\n"
                         "        if self.len == self.cap {\n"
                         "            let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };\n"
