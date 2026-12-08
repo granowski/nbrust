@@ -93,6 +93,20 @@ static Type *check_node(ASTNode *node) {
                 s = symbol_table_lookup(t, node->data.ident.name);
             }
             if (!s) {
+                // Unit variant path such as Option::None resolves to its enum
+                char *sep = strstr(node->data.ident.name, "::");
+                if (sep) {
+                    char *prefix = strndup(node->data.ident.name, sep - node->data.ident.name);
+                    Symbol *es = symbol_table_lookup(current_table, prefix);
+                    if (es && es->type && es->type->kind == TYPE_ENUM) s = es;
+                    free(prefix);
+                }
+            }
+            if (!s && (strcmp(node->data.ident.name, "None") == 0 || strcmp(node->data.ident.name, "Some") == 0)) {
+                Symbol *os = symbol_table_lookup(current_table, "Option");
+                if (os && os->type && os->type->kind == TYPE_ENUM) s = os;
+            }
+            if (!s) {
                 result = type_new(TYPE_UNKNOWN);
             } else {
                 result = s->type;
@@ -252,7 +266,10 @@ static Type *check_node(ASTNode *node) {
             Type *then_t = check_node(node->data.if_stmt.then_branch);
             if (node->data.if_stmt.else_branch) {
                 Type *else_t = check_node(node->data.if_stmt.else_branch);
-                if (!type_equals(then_t, else_t)) {
+                if (then_t && else_t && then_t->kind != TYPE_UNKNOWN && else_t->kind != TYPE_UNKNOWN &&
+                    !(then_t->kind == TYPE_PRIMITIVE && then_t->data.primitive == PRIM_VOID) &&
+                    !(else_t->kind == TYPE_PRIMITIVE && else_t->data.primitive == PRIM_VOID) &&
+                    !type_equals(then_t, else_t)) {
                     fprintf(stderr, "Type error: if/else branches have incompatible types %s and %s\n", 
                             type_to_string(then_t), type_to_string(else_t));
                 }
@@ -298,6 +315,7 @@ static Type *check_node(ASTNode *node) {
         case AST_CALL: {
             char *name = node->data.call.name;
             Symbol *s = symbol_table_lookup_path(current_table, name);
+            Type *variant_enum = NULL;
             if (!s) {
                 // Try replacing Point::new with Point_new for lookup
                 char *alt_name = strdup(name);
@@ -315,6 +333,9 @@ static Type *check_node(ASTNode *node) {
                      if (ss && ss->scope) {
                           s = symbol_table_lookup(ss->scope, underscore + 1);
                      }
+                     if (!s && ss && ss->type && ss->type->kind == TYPE_ENUM) {
+                          variant_enum = ss->type;
+                     }
                      free(copy);
                 }
                 free(alt_name);
@@ -324,6 +345,8 @@ static Type *check_node(ASTNode *node) {
             }
             if (s && s->type && s->type->kind == TYPE_ENUM) {
                 result = s->type;
+            } else if (!s && variant_enum) {
+                result = variant_enum;
             } else if (!s || !s->type || s->type->kind != TYPE_FUNCTION) {
                 // Heuristic for built-in or unknown functions
                 result = type_primitive(PRIM_I32);
