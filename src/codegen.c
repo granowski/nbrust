@@ -311,6 +311,22 @@ static void codegen_node(ASTNode *node, FILE *out) {
     codegen_node_ext(node, out, 0);
 }
 
+void codegen_emit_prototype(ASTNode *node, FILE *out) {
+    if (!node || node->type != AST_FUNC || node->data.func.body == NULL) return;
+    if (node->data.func.is_generic || strcmp(node->data.func.name, "main") == 0) return;
+    fprintf(out, "%s ", map_type(node->data.func.return_type));
+    if (current_crate_name_internal) {
+        fprintf(out, "%s_%s(", current_crate_name_internal, node->data.func.name);
+    } else {
+        fprintf(out, "%s(", node->data.func.name);
+    }
+    for (int i = 0; i < node->data.func.param_count; i++) {
+        codegen_node_ext(node->data.func.params[i], out, 0);
+        if (i < node->data.func.param_count - 1) fprintf(out, ", ");
+    }
+    fprintf(out, ");\n");
+}
+
 static int codegen_is_string_struct(Type *t) {
     return t && t->kind == TYPE_STRUCT && t->data.struct_type.name && strcmp(t->data.struct_type.name, "String") == 0;
 }

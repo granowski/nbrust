@@ -1272,6 +1272,18 @@ done_call:;
                       }
                  }
             }
+            if (!(rt && (rt->kind == TYPE_STRUCT || rt->kind == TYPE_ENUM)) &&
+                node->data.method_call.receiver->type == AST_IDENT &&
+                strcmp(node->data.method_call.receiver->data.ident.name, "self") == 0 &&
+                current_specialization_mangled) {
+                char *old_mname = node->data.method_call.method_name;
+                size_t plen = strlen(current_specialization_mangled);
+                if (old_mname && !is_already_specialized(old_mname) && strncmp(old_mname, current_specialization_mangled, plen) != 0) {
+                    char *new_mname = malloc(plen + 1 + strlen(old_mname) + 1);
+                    sprintf(new_mname, "%s_%s", current_specialization_mangled, old_mname);
+                    node->data.method_call.method_name = new_mname;
+                }
+            }
             if (rt && (rt->kind == TYPE_ENUM || rt->kind == TYPE_STRUCT || rt->kind == TYPE_REFERENCE)) {
                 if (rt->kind == TYPE_REFERENCE) rt = rt->data.reference.inner;
                 char *tname = (rt->kind == TYPE_ENUM) ? rt->data.enum_type.name : (rt->kind == TYPE_STRUCT ? rt->data.struct_type.name : NULL);

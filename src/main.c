@@ -247,6 +247,11 @@ int main(int argc, char **argv) {
         // Monomorphization emit needs to happen after we've processed all nodes
         // but before we generate code for them, so specialized structs are defined.
         if (target.backend == BACKEND_C) {
+            for (int i = 0; i < all_node_count; i++) {
+                if (all_nodes[i]->type == AST_FUNC && all_nodes[i]->data.func.generic_param_count == 0) {
+                    codegen_emit_prototype(all_nodes[i], f);
+                }
+            }
             monomorphization_emit_methods(f, target);
         }
 
