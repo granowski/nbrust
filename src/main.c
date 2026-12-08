@@ -420,6 +420,8 @@ static void inject_prelude(const char *text) {
     parser_init(&p, &l);
     while (p.current.type != TOKEN_EOF) {
         if (p.current.type == TOKEN_ENUM) add_node(parse_enum(&p));
+        else if (p.current.type == TOKEN_STRUCT) add_node(parse_struct(&p));
+        else if (p.current.type == TOKEN_IMPL) add_node(parse_impl(&p));
         else {
             p.current = p.next;
             p.next = lexer_next_token(p.lexer);
@@ -431,11 +433,27 @@ static void maybe_inject_prelude(const char *path, const char *source) {
     if (prelude_checked) return;
     prelude_checked = 1;
     if (strstr(path, "std/src/") || strstr(source, "extern crate std")) return;
-    char prelude[512] = "";
+    char prelude[4096] = "";
     if (strstr(source, "Option") && !strstr(source, "enum Option"))
         strcat(prelude, "enum Option<T> { Some(T), None, }\n");
     if (strstr(source, "Result") && !strstr(source, "enum Result"))
         strcat(prelude, "enum Result<T, E> { Ok(T), Err(E), }\n");
+    if (strstr(source, "Vec") && !strstr(source, "struct Vec"))
+        strcat(prelude, "pub struct Vec<T> { data: *mut T, len: usize, cap: usize, }\n"
+                        "impl<T> Vec<T> {\n"
+                        "    pub fn new() -> Vec<T> { Vec { data: 0 as *mut T, len: 0, cap: 0 } }\n"
+                        "    pub fn len(&self) -> usize { self.len }\n"
+                        "    pub fn push(&mut self, item: T) {\n"
+                        "        if self.len == self.cap {\n"
+                        "            let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };\n"
+                        "            let new_data: *mut T = unsafe { realloc(self.data as *mut void, new_cap * sizeof(T)) as *mut T };\n"
+                        "            self.data = new_data;\n"
+                        "            self.cap = new_cap;\n"
+                        "        }\n"
+                        "        unsafe { *(self.data + self.len) = item };\n"
+                        "        self.len = self.len + 1;\n"
+                        "    }\n"
+                        "}\n");
     if (prelude[0]) inject_prelude(prelude);
 }
 
