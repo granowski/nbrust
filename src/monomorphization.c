@@ -1546,16 +1546,55 @@ static int has_unresolved_token(const char *name) {
     return bad;
 }
 
+static int type_spec_field_is(ASTNode *field, const char *name) {
+    if (!field || field->type != AST_PARAM || !field->data.param.type_name) return 0;
+    const char *t = field->data.param.type_name;
+    if (strchr(t, '*') || strchr(t, '&')) return 0;
+    if (strncmp(t, "struct ", 7) == 0) t += 7;
+    return strcmp(t, name) == 0;
+}
+
+static int type_spec_contains_by_value(ASTNode *container, const char *name) {
+    if (container->type == AST_STRUCT_DECL) {
+        for (int i = 0; i < container->data.struct_decl.field_count; i++) {
+            if (type_spec_field_is(container->data.struct_decl.fields[i], name)) return 1;
+        }
+    } else if (container->type == AST_ENUM_DECL) {
+        for (int i = 0; i < container->data.enum_decl.variant_count; i++) {
+            ASTNode *v = container->data.enum_decl.variants[i];
+            for (int j = 0; j < v->data.enum_variant.field_count; j++) {
+                if (type_spec_field_is(v->data.enum_variant.fields[j], name)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void type_spec_emit_dfs(int idx, SpecializationNode **items, int *state, int n, FILE *out) {
+    if (state[idx]) return;
+    state[idx] = 1;
+    for (int j = 0; j < n; j++) {
+        if (!state[j] && type_spec_contains_by_value(items[idx]->node, items[j]->mangled_name)) {
+            type_spec_emit_dfs(j, items, state, n, out);
+        }
+    }
+    codegen_emit_type_body(items[idx]->node, out);
+    state[idx] = 2;
+}
+
 void monomorphization_emit_type_bodies(FILE *out, Target target) {
-    SpecializationNode *type_curr = specializations;
-    while (type_curr) {
+    int total = 0;
+    for (SpecializationNode *c = specializations; c; c = c->next) total++;
+    SpecializationNode **items = malloc(sizeof(SpecializationNode *) * (total ? total : 1));
+    int *state = calloc(total ? total : 1, sizeof(int));
+    int count = 0;
+
+    for (SpecializationNode *type_curr = specializations; type_curr; type_curr = type_curr->next) {
         if (type_curr->node->type == AST_STRUCT_DECL || type_curr->node->type == AST_ENUM_DECL) {
             if (strstr(type_curr->mangled_name, "String") || strstr(type_curr->mangled_name, "char*") || strstr(type_curr->mangled_name, "Self_Item") || has_unresolved_token(type_curr->mangled_name)) {
-                 type_curr = type_curr->next;
                  continue;
             }
             if (strcmp(type_curr->mangled_name, "Vec_i32") == 0 || strcmp(type_curr->mangled_name, "Vec_u8") == 0 || strcmp(type_curr->mangled_name, "Vec_i8") == 0) {
-                 type_curr = type_curr->next;
                  continue;
             }
             // Ensure nodes are marked correctly for codegen
@@ -1571,10 +1610,15 @@ void monomorphization_emit_type_bodies(FILE *out, Target target) {
                 if (type_curr->node->data.enum_decl.name) free(type_curr->node->data.enum_decl.name);
                 type_curr->node->data.enum_decl.name = strdup(type_curr->mangled_name);
             }
-            codegen_emit_type_body(type_curr->node, out);
+            items[count++] = type_curr;
         }
-        type_curr = type_curr->next;
     }
+
+    // Emit each type after every type it holds by value
+    for (int i = 0; i < count; i++) type_spec_emit_dfs(i, items, state, count, out);
+
+    free(items);
+    free(state);
 }
 
 void monomorphization_emit_methods(FILE *out, Target target) {
