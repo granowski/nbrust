@@ -261,6 +261,23 @@ static void retarget_variant_call(ASTNode *init, ASTNode *enum_decl, const char 
     }
 }
 
+static void ensure_nested_specialization(const char *base, char **args, int count, const char *mangled) {
+    static int depth = 0;
+    if (is_specialized(mangled) || depth > 8) return;
+    ASTNode *generic = monomorphization_lookup(base);
+    if (!generic || (generic->type != AST_STRUCT_DECL && generic->type != AST_ENUM_DECL)) return;
+    char **gparams = (generic->type == AST_STRUCT_DECL) ? generic->data.struct_decl.generic_params : generic->data.enum_decl.generic_params;
+    int gcount = (generic->type == AST_STRUCT_DECL) ? generic->data.struct_decl.generic_param_count : generic->data.enum_decl.generic_param_count;
+    if (gcount != count) return;
+    depth++;
+    char *old_m = current_specialization_mangled;
+    current_specialization_mangled = (char*)mangled;
+    register_specialization(mangled, specialize_node(generic, gparams, args, count));
+    specialize_methods(base, mangled, gparams, args, count);
+    current_specialization_mangled = old_m;
+    depth--;
+}
+
 static char *substitute_type(const char *type, char **params, char **args, int count) {
     if (!type) return NULL;
     
@@ -396,6 +413,7 @@ static char *substitute_type(const char *type, char **params, char **args, int c
             }
             
             char *mangled = mangle_name(base, arg_tokens, arg_idx);
+            ensure_nested_specialization(base, arg_tokens, arg_idx, mangled);
             for (int i = 0; i < arg_idx; i++) free(arg_tokens[i]);
             free(type_copy);
             return mangled;
