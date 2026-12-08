@@ -649,7 +649,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 for (int i = 0; i < node->data.trait_decl.method_count; i++) {
                     ASTNode *m = node->data.trait_decl.methods[i];
                     if (m->type == AST_FUNC) {
-                        fprintf(out, "    %s (*%s)(void* self", map_type(m->data.func.return_type), m->data.func.name);
+                        fprintf(out, "    %s (*%s)(void* self", m->data.func.return_type ? map_type(m->data.func.return_type) : "void", m->data.func.name);
                         for (int j = 0; j < m->data.func.param_count; j++) {
                             if (m->data.func.params[j]->type == AST_PARAM && m->data.func.params[j]->data.param.name && strcmp(m->data.func.params[j]->data.param.name, "self") == 0) continue;
                             fprintf(out, ", %s", map_type(m->data.func.params[j]->data.param.type_name));
@@ -673,7 +673,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     char *old_name = m->data.func.name;
                     
                     // Emit the trait version for dynamic dispatch
-                    fprintf(out, "%s %s_%s_%s(void* _self_ptr", map_type(m->data.func.return_type), node->data.trait_impl.struct_name, node->data.trait_impl.trait_name, old_name);
+                    fprintf(out, "%s %s_%s_%s(void* _self_ptr", m->data.func.return_type ? map_type(m->data.func.return_type) : "void", node->data.trait_impl.struct_name, node->data.trait_impl.trait_name, old_name);
                     for (int j = 0; j < m->data.func.param_count; j++) {
                         ASTNode *p = m->data.func.params[j];
                         if (p->type == AST_PARAM && p->data.param.name && (strcmp(p->data.param.name, "self") == 0 || strcmp(p->data.param.name, "&self") == 0)) continue;
@@ -690,7 +690,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     sprintf(new_name, "%s_%s", node->data.trait_impl.struct_name, old_name);
                     m->data.func.name = new_name;
                     
-                    fprintf(out, "%s %s(", map_type(m->data.func.return_type), m->data.func.name);
+                    fprintf(out, "%s %s(", m->data.func.return_type ? map_type(m->data.func.return_type) : "void", m->data.func.name);
                     for (int j = 0; j < m->data.func.param_count; j++) {
                         codegen_node_ext(m->data.func.params[j], out, 0);
                         if (j < m->data.func.param_count - 1) fprintf(out, ", ");
@@ -1052,7 +1052,20 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             }
             if (node->data.var_decl.init) { 
                 fprintf(out, " = "); 
-                codegen_node_ext(node->data.var_decl.init, out, 1); 
+                ASTNode *init = node->data.var_decl.init;
+                const char *concrete = NULL;
+                if (init->type == AST_IDENT) {
+                    Symbol *s = symbol_table_lookup(current_table, init->data.ident.name);
+                    if (s && s->type && s->type->kind == TYPE_STRUCT && strncmp(s->type->data.struct_type.name, "dyn ", 4) != 0) concrete = s->type->data.struct_type.name;
+                }
+                if (!concrete && init->resolved_type && init->resolved_type->kind == TYPE_STRUCT && strncmp(init->resolved_type->data.struct_type.name, "dyn ", 4) != 0) concrete = init->resolved_type->data.struct_type.name;
+                if (node->data.var_decl.type_name && strncmp(node->data.var_decl.type_name, "dyn ", 4) == 0 && concrete) {
+                    fprintf(out, "{ .data = (void*)&");
+                    codegen_node_ext(init, out, 1);
+                    fprintf(out, ", .vtable = &%s_%s_vtable }", concrete, node->data.var_decl.type_name + 4);
+                } else {
+                    codegen_node_ext(init, out, 1);
+                }
             }
             fprintf(out, ";\n");
             break;

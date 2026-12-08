@@ -1242,7 +1242,7 @@ done_call:;
             
             if (rt && (rt->kind == TYPE_STRUCT || rt->kind == TYPE_ENUM)) {
                  char *tname = (rt->kind == TYPE_STRUCT) ? rt->data.struct_type.name : rt->data.enum_type.name;
-                 if (tname) {
+                 if (tname && strncmp(tname, "dyn ", 4) != 0) {
                       char *old_mname = node->data.method_call.method_name;
                       // Only mangle if not already mangled
                       if (old_mname && !is_already_specialized(old_mname) && strncmp(old_mname, tname, strlen(tname)) != 0) {
