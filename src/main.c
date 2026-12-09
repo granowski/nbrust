@@ -27,11 +27,17 @@ static int all_node_count = 0;
 
 static int all_node_cap = 0;
 
+static int *all_node_is_std = NULL;
+
+static int current_source_is_std = 0;
+
 static void add_node(ASTNode *node) {
     if (all_node_count == all_node_cap) {
         all_node_cap = all_node_cap == 0 ? 128 : all_node_cap * 2;
         all_nodes = realloc(all_nodes, sizeof(ASTNode *) * all_node_cap);
+        all_node_is_std = realloc(all_node_is_std, sizeof(int) * all_node_cap);
     }
+    all_node_is_std[all_node_count] = current_source_is_std;
     all_nodes[all_node_count++] = node;
 }
 
@@ -500,6 +506,9 @@ static void process_file(const char *path, Target target) {
     source[len] = '\0';
     fclose(f);
 
+    int old_source_is_std = current_source_is_std;
+    current_source_is_std = current_crate_name && strcmp(current_crate_name, "std") == 0;
+
     maybe_inject_prelude(path, source);
 
     Lexer l;
@@ -584,5 +593,6 @@ static void process_file(const char *path, Target target) {
         }
     }
     free(source);
+    current_source_is_std = old_source_is_std;
     current_crate_name = old_crate;
 }
