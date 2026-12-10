@@ -158,6 +158,8 @@ typedef struct ASTNode {
             char *method_name;
             struct ASTNode **args;
             int arg_count;
+            char *resolved_func;   // C-level function that implements the call, set by the type checker
+            int self_by_ref;       // 1 when the resolved function takes self by reference
         } method_call;
         struct {
             char *name;

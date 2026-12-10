@@ -20,10 +20,11 @@ $CC $CFLAGS -c src/monomorphization.c -o obj/monomorphization.o
 $CC $CFLAGS -c src/codegen.c -o obj/codegen.o
 $CC $CFLAGS -c src/codegen_arm64.c -o obj/codegen_arm64.o
 $CC $CFLAGS -c src/codegen_armv6.c -o obj/codegen_armv6.o
+$CC $CFLAGS -c src/intrinsics.c -o obj/intrinsics.o
 
 $CC obj/main.o obj/lexer.o obj/parser.o obj/symbol_table.o obj/type_checker.o \
     obj/borrow_checker.o obj/macro_expand.o obj/types.o obj/monomorphization.o \
-    obj/codegen.o obj/codegen_arm64.o obj/codegen_armv6.o -o nbrust
+    obj/codegen.o obj/codegen_arm64.o obj/codegen_armv6.o obj/intrinsics.o -o nbrust
 
 if [ $? -eq 0 ]; then
     echo "nbrust built successfully."

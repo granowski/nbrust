@@ -7,5 +7,7 @@
 void type_checker_run(ASTNode *root);
 void type_checker_reset();
 void type_checker_declare(ASTNode *node);
+void type_checker_declare_function(ASTNode *node);
+void type_checker_add_module_alias(const char *name);
 
 #endif

@@ -7,6 +7,7 @@
 #include "macro_expand.h"
 #include "borrow_checker.h"
 #include "monomorphization.h"
+#include "intrinsics.h"
 
 #include <string.h>
 #include <libgen.h>
@@ -131,6 +132,7 @@ int main(int argc, char **argv) {
         type_checker_reset();
         for (int i = 0; i < all_node_count; i++) type_checker_declare(all_nodes[i]);
         for (int i = 0; i < monomorphization_specialization_count(); i++) type_checker_declare(monomorphization_specialization_at(i));
+        for (int i = 0; i < monomorphization_specialization_count(); i++) type_checker_declare_function(monomorphization_specialization_at(i));
         for (int i = 0; i < all_node_count; i++) type_checker_run(all_nodes[i]);
     }
 
@@ -153,6 +155,7 @@ int main(int argc, char **argv) {
     fflush(stderr);
     for (int i = 0; i < all_node_count; i++) type_checker_declare(all_nodes[i]);
     for (int i = 0; i < monomorphization_specialization_count(); i++) type_checker_declare(monomorphization_specialization_at(i));
+    for (int i = 0; i < monomorphization_specialization_count(); i++) type_checker_declare_function(monomorphization_specialization_at(i));
     // Pre-register all top-level types and functions first
     for (int i = 0; i < all_node_count; i++) {
         ASTNode *node = all_nodes[i];
@@ -169,6 +172,9 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < all_node_count; i++) {
         ASTNode *node = all_nodes[i];
+        // Generic impls are templates; their specialized methods are checked as specialized functions below.
+        if (node->type == AST_IMPL && node->data.impl_block.generic_param_count > 0) continue;
+        if (node->type == AST_TRAIT_IMPL && node->data.trait_impl.generic_param_count > 0) continue;
         if (node->type != AST_STRUCT_DECL && node->type != AST_ENUM_DECL) {
             fprintf(stderr, "  node %d\n", i);
             fflush(stderr);
@@ -216,10 +222,12 @@ int main(int argc, char **argv) {
                     "typedef int8_t i8;\n"
                     "typedef size_t usize;\n"
                     "\n"
+                    "struct nb_unit { char _; };\n"
                     "struct Vec_u8 { u8* data; usize len; usize cap; };\n"
                     "struct Vec_i32 { i32* data; usize len; usize cap; };\n"
                     "struct Vec_i8 { i8* data; usize len; usize cap; };\n"
                     "\n");
+            fprintf(f, "%s", intrinsics_c_helpers());
 
             // Re-order for full definitions:
             // 1. Forward declarations for all types (non-generic and specialized)
@@ -343,6 +351,7 @@ int main(int argc, char **argv) {
                 "typedef size_t usize;\n"
                 //"typedef ssize_t isize;\n"
                 "\n");
+            printf("struct nb_unit { char _; };\n");
             printf("struct Vec_u8 { u8* data; usize len; usize cap; };\n");
             printf("struct Vec_i32 { i32* data; usize len; usize cap; };\n");
             printf("struct Vec_i8 { i8* data; usize len; usize cap; };\n\n");
@@ -432,6 +441,39 @@ int main(int argc, char **argv) {
 }
 
 static int prelude_checked = 0;
+static int option_available = 0;
+static int result_available = 0;
+
+// Built-in Result: the enum plus the methods the language prelude provides. Failure paths abort through the C runtime helper.
+static const char *RESULT_PRELUDE =
+    "enum Result<T, E> { Ok(T), Err(E), }\n"
+    "extern \"C\" { fn __nbrust_panic(msg: &str); }\n"
+    "impl<T, E> Result<T, E> {\n"
+    "    pub fn is_ok(&self) -> bool {\n"
+    "        match self {\n"
+    "            Result::Ok(_) => { return true; }\n"
+    "            Result::Err(_) => { return false; }\n"
+    "        }\n"
+    "    }\n"
+    "    pub fn is_err(&self) -> bool {\n"
+    "        match self {\n"
+    "            Result::Ok(_) => { return false; }\n"
+    "            Result::Err(_) => { return true; }\n"
+    "        }\n"
+    "    }\n"
+    "    pub fn unwrap(self) -> T {\n"
+    "        match self {\n"
+    "            Result::Ok(val) => { return val; }\n"
+    "            Result::Err(_) => { unsafe { __nbrust_panic(\"called `Result::unwrap()` on an `Err` value\"); } }\n"
+    "        }\n"
+    "    }\n"
+    "    pub fn expect(self, msg: &str) -> T {\n"
+    "        match self {\n"
+    "            Result::Ok(val) => { return val; }\n"
+    "            Result::Err(_) => { unsafe { __nbrust_panic(msg); } }\n"
+    "        }\n"
+    "    }\n"
+    "}\n";
 
 static void inject_prelude(const char *text) {
     Lexer l;
@@ -442,6 +484,7 @@ static void inject_prelude(const char *text) {
         if (p.current.type == TOKEN_ENUM) add_node(parse_enum(&p));
         else if (p.current.type == TOKEN_STRUCT) add_node(parse_struct(&p));
         else if (p.current.type == TOKEN_IMPL) add_node(parse_impl(&p));
+        else if (p.current.type == TOKEN_EXTERN) add_node(parse_extern_block(&p));
         else {
             p.current = p.next;
             p.next = lexer_next_token(p.lexer);
@@ -449,15 +492,37 @@ static void inject_prelude(const char *text) {
     }
 }
 
+// Std files loaded through a 'use' line need Option and Result even when the user file never names them.
+static void ensure_option_result_prelude(void) {
+    if (!option_available) {
+        option_available = 1;
+        inject_prelude("enum Option<T> { Some(T), None, }\n");
+    }
+    if (!result_available) {
+        result_available = 1;
+        inject_prelude(RESULT_PRELUDE);
+    }
+}
+
 static void maybe_inject_prelude(const char *path, const char *source) {
     if (prelude_checked) return;
     prelude_checked = 1;
-    if (strstr(path, "std/src/") || strstr(source, "extern crate std")) return;
+    if (strstr(path, "std/src/") || strstr(source, "extern crate std")) {
+        option_available = 1;
+        result_available = 1;
+        return;
+    }
+    if (strstr(source, "enum Option")) option_available = 1;
+    if (strstr(source, "enum Result")) result_available = 1;
     char prelude[4096] = "";
-    if (strstr(source, "Option") && !strstr(source, "enum Option"))
+    if (strstr(source, "Option") && !option_available) {
+        option_available = 1;
         strcat(prelude, "enum Option<T> { Some(T), None, }\n");
-    if (strstr(source, "Result") && !strstr(source, "enum Result"))
-        strcat(prelude, "enum Result<T, E> { Ok(T), Err(E), }\n");
+    }
+    if (strstr(source, "Result") && !result_available) {
+        result_available = 1;
+        strcat(prelude, RESULT_PRELUDE);
+    }
     if (strstr(source, "Vec") && !strstr(source, "struct Vec"))
         strcat(prelude, "pub struct Vec<T> { data: *mut T, len: usize, cap: usize, }\n"
                         "impl<T> Vec<T> {\n"
@@ -482,6 +547,47 @@ static void maybe_inject_prelude(const char *path, const char *source) {
                         "    pub fn as_str(&self) -> &str { return self.data; }\n"
                         "}\n");
     if (prelude[0]) inject_prelude(prelude);
+}
+
+// Maps a 'use std::<key>' path to the std source file that defines it.
+typedef struct {
+    const char *key;
+    const char *file;
+    int loaded;
+} StdUseEntry;
+
+static StdUseEntry std_use_table[] = {
+    {"time", "std/src/time.rs", 0},
+    {"io", "std/src/stdio.rs", 0},
+    {"collections::HashSet", "std/src/hashset.rs", 0},
+};
+
+// Loads the std file for a 'use std::...' line, registers module aliases, and rejects unknown std paths.
+static void load_std_for_use(ASTNode *use_node, Target target) {
+    const char *path = use_node->data.use_stmt.path;
+    if (strncmp(path, "std::", 5) != 0) return;
+    const char *rest = path + 5;
+    int table_size = (int)(sizeof(std_use_table) / sizeof(std_use_table[0]));
+    for (int i = 0; i < table_size; i++) {
+        size_t klen = strlen(std_use_table[i].key);
+        if (strncmp(rest, std_use_table[i].key, klen) != 0) continue;
+        const char *after = rest + klen;
+        if (*after != '\0' && strncmp(after, "::", 2) != 0) continue;
+        if (!std_use_table[i].loaded) {
+            std_use_table[i].loaded = 1;
+            ensure_option_result_prelude();
+            process_file(std_use_table[i].file, target);
+        }
+        // 'use std::io;' and 'use std::io::{self, ...};' make the module name usable as a path prefix.
+        const char *alias = strrchr(std_use_table[i].key, ':');
+        alias = alias ? alias + 1 : std_use_table[i].key;
+        if (*after == '\0' || strstr(after, "self")) {
+            if (strchr(std_use_table[i].key, ':') == NULL) type_checker_add_module_alias(alias);
+        }
+        return;
+    }
+    fprintf(stderr, "error: line %d: unsupported std path 'use %s'\n", use_node->line, path);
+    exit(1);
 }
 
 static void process_file(const char *path, Target target) {
@@ -533,8 +639,10 @@ static void process_file(const char *path, Target target) {
         if (p.current.type == TOKEN_STRUCT) ast = parse_struct(&p);
         else if (p.current.type == TOKEN_IMPL) ast = parse_impl(&p);
         else if (p.current.type == TOKEN_TRAIT) ast = parse_trait(&p);
-        else if (p.current.type == TOKEN_USE) ast = parse_use(&p);
-        else if (p.current.type == TOKEN_MOD) {
+        else if (p.current.type == TOKEN_USE) {
+            ast = parse_use(&p);
+            if (ast && ast->type == AST_USE) load_std_for_use(ast, target);
+        } else if (p.current.type == TOKEN_MOD) {
             ast = parse_mod(&p);
             if (ast && ast->type == AST_MOD && ast->data.module.body == NULL) {
                 char mod_path[1024];

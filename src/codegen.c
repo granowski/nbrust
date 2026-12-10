@@ -352,6 +352,12 @@ static int codegen_returns_value(ASTNode *func) {
     return func->data.func.return_type && strcmp(func->data.func.return_type, "void") != 0 && strcmp(func->data.func.return_type, "()") != 0;
 }
 
+// A call whose resolved result type is void yields no value, so it cannot be returned.
+static int codegen_is_void_call(ASTNode *node) {
+    return node && node->type == AST_CALL && node->resolved_type && node->resolved_type->kind == TYPE_PRIMITIVE &&
+           node->resolved_type->data.primitive == PRIM_VOID;
+}
+
 static void codegen_branch(ASTNode *branch, FILE *out, int is_tail) {
     if (!branch) return;
     if (!is_tail) {
@@ -363,6 +369,10 @@ static void codegen_branch(ASTNode *branch, FILE *out, int is_tail) {
         fprintf(out, "{ ");
         codegen_node_ext(branch, out, 1);
         fprintf(out, "; __builtin_unreachable(); }\n");
+    } else if (codegen_is_void_call(branch)) {
+        fprintf(out, "{ ");
+        codegen_node_ext(branch, out, 1);
+        fprintf(out, "; }\n");
     } else {
         fprintf(out, "{ return ");
         codegen_node_ext(branch, out, 1);
@@ -446,6 +456,53 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             current_impl_struct[0] = '\0';
             break;
         case AST_METHOD_CALL: {
+            if (node->data.method_call.resolved_func) {
+                // Type-directed lowering: the type checker resolved the function and how it takes self.
+                ASTNode *recv = node->data.method_call.receiver;
+                Type *rt = recv->resolved_type;
+                if (!rt) {
+                    fprintf(stderr, "codegen error: line %d: receiver of method '%s' has no resolved type\n", node->line, node->data.method_call.method_name);
+                    exit(1);
+                }
+                int recv_is_ptr = (rt->kind == TYPE_REFERENCE || rt->kind == TYPE_POINTER);
+                int recv_is_lvalue = (recv->type == AST_IDENT || recv->type == AST_FIELD_ACCESS || recv->type == AST_INDEX ||
+                                      (recv->type == AST_UNOP && recv->data.unop.op && strcmp(recv->data.unop.op, "*") == 0));
+                if (!(node->data.method_call.self_by_ref && !recv_is_ptr && !recv_is_lvalue)) {
+                    fprintf(out, "%s(", node->data.method_call.resolved_func);
+                }
+                if (node->data.method_call.self_by_ref) {
+                    if (recv_is_ptr) {
+                        codegen_node_ext(recv, out, 1);
+                    } else if (recv_is_lvalue) {
+                        fprintf(out, "&");
+                        codegen_node_ext(recv, out, 1);
+                    } else {
+                        // An rvalue receiver is bound to a temporary so its address can be taken.
+                        static int recv_tmp_counter = 0;
+                        int tmp_id = recv_tmp_counter++;
+                        fprintf(out, "({ typeof(");
+                        codegen_node_ext(recv, out, 1);
+                        fprintf(out, ") __nb_recv%d = ", tmp_id);
+                        codegen_node_ext(recv, out, 1);
+                        fprintf(out, "; %s(&__nb_recv%d", node->data.method_call.resolved_func, tmp_id);
+                        for (int i = 0; i < node->data.method_call.arg_count; i++) {
+                            fprintf(out, ", ");
+                            codegen_node_ext(node->data.method_call.args[i], out, 1);
+                        }
+                        fprintf(out, "); })");
+                        break;
+                    }
+                } else {
+                    if (recv_is_ptr) fprintf(out, "*");
+                    codegen_node_ext(recv, out, 1);
+                }
+                for (int i = 0; i < node->data.method_call.arg_count; i++) {
+                    fprintf(out, ", ");
+                    codegen_node_ext(node->data.method_call.args[i], out, 1);
+                }
+                fprintf(out, ")");
+                break;
+            }
             if (node->data.method_call.receiver) {
                 if (node->data.method_call.receiver->type == AST_IDENT || node->data.method_call.receiver->type == AST_VAR_DECL || node->data.method_call.receiver->type == AST_UNOP) {
                     char *mname = node->data.method_call.method_name;
@@ -852,7 +909,9 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 fprintf(out, (is_expr && is_println) ? "(printf(" : "printf(");
                 if (node->data.macro_call.arg_count > 0 && (node->data.macro_call.args[0]->type == AST_STRING_LITERAL || node->data.macro_call.args[0]->type == AST_LITERAL)) {
                     char *fmt_val = (node->data.macro_call.args[0]->type == AST_STRING_LITERAL) ? node->data.macro_call.args[0]->data.string_literal.value : node->data.macro_call.args[0]->data.literal.value;
-                    char *fmt = strdup(fmt_val);
+                    // Each '{}' can grow by up to 2 characters (for example '%lld'), so size the buffer for twice the input.
+                    char *fmt = malloc(strlen(fmt_val) * 2 + 1);
+                    strcpy(fmt, fmt_val);
                     char *p = fmt;
                     int arg_idx = 1;
                     while ((p = strstr(p, "{}"))) {
@@ -873,14 +932,14 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                                         case PRIM_CHAR: spec = 'c'; break;
                                         case PRIM_I8: spec = 's'; break;
                                         case PRIM_I32: spec = 'd'; break;
-                                        case PRIM_I64: spec = 'l'; break; 
+                                        case PRIM_I64: spec = 'l'; break;
                                         case PRIM_F32:
                                         case PRIM_F64: spec = 'f'; break;
                                         case PRIM_BOOL: spec = 'd'; break;
                                         case PRIM_U32: spec = 'u'; break;
-                                        case PRIM_U64: spec = 'l'; break; // Should be %llu but fallback to %ld
+                                        case PRIM_U64: spec = 'U'; break;
                                         case PRIM_USIZE: spec = 'z'; break; // %zu
-                                        case PRIM_ISIZE: spec = 'l'; break;
+                                        case PRIM_ISIZE: spec = 'Z'; break;
                                         case PRIM_U8: spec = 'u'; break;
                                         case PRIM_I16: spec = 'd'; break;
                                         case PRIM_U16: spec = 'u'; break;
@@ -910,30 +969,24 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                             fprintf(stderr, "codegen error: println!/print! has more '{}' placeholders than arguments\n");
                             exit(1);
                         }
-                        p[0] = '%';
-                        if (spec == 'l') {
-                             p[1] = 'l'; p[2] = 'd'; // Corrected to %lld
-                             // But we need to move the rest of the string
-                             memmove(p+3, p+2, strlen(p+2)+1);
-                             p += 3;
-                        } else if (spec == 'z') {
-                             p[1] = 'z'; p[2] = 'u';
-                             memmove(p+3, p+2, strlen(p+2)+1);
-                             p += 3;
-                        } else if (spec == 'd' && arg_idx < node->data.macro_call.arg_count) {
-                             ASTNode *arg = node->data.macro_call.args[arg_idx];
-                             if (arg->type == AST_METHOD_CALL && arg->data.method_call.method_name && strstr(arg->data.method_call.method_name, "len")) {
-                                 p[1] = 'z'; p[2] = 'u';
-                                 memmove(p+3, p+2, strlen(p+2)+1);
-                                 p += 3;
-                             } else {
-                                 p[1] = spec;
-                                 p += 2;
-                             }
-                        } else {
-                             p[1] = spec;
-                             p += 2;
+                        const char *repl = NULL;
+                        char single[3] = {'%', spec, 0};
+                        switch (spec) {
+                            case 'l': repl = "%lld"; break;
+                            case 'U': repl = "%llu"; break;
+                            case 'Z': repl = "%zd"; break;
+                            case 'z': repl = "%zu"; break;
+                            default: repl = single; break;
                         }
+                        if (spec == 'd' && arg_idx < node->data.macro_call.arg_count) {
+                            ASTNode *arg = node->data.macro_call.args[arg_idx];
+                            if (arg->type == AST_METHOD_CALL && arg->data.method_call.method_name && strstr(arg->data.method_call.method_name, "len")) repl = "%zu";
+                        }
+                        size_t repl_len = strlen(repl);
+                        // The '{}' placeholder is 2 characters; make room first, then write the specifier.
+                        memmove(p + repl_len, p + 2, strlen(p + 2) + 1);
+                        memcpy(p, repl, repl_len);
+                        p += repl_len;
                         arg_idx++;
                     }
                     fprintf(out, "\"%s\"", fmt);
@@ -969,7 +1022,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             for (int i = 0; i < node->data.extern_block.count; i++) {
                 ASTNode *item = node->data.extern_block.items[i];
                 if (item->type == AST_FUNC) {
-                    fprintf(out, "extern %s %s(", map_type(item->data.func.return_type), item->data.func.name);
+                    fprintf(out, "extern %s %s(", item->data.func.return_type ? map_type(item->data.func.return_type) : "void", item->data.func.name);
                     for (int j = 0; j < item->data.func.param_count; j++) {
                         ASTNode *param = item->data.func.params[j];
                         const char *ptype = map_type(param->data.param.type_name);
@@ -985,6 +1038,13 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             break;
         case AST_EXTERN_CRATE:
             fprintf(out, "// extern crate %s;\n", node->data.extern_crate.name);
+            break;
+        case AST_TUPLE:
+            if (node->data.tuple.count != 0) {
+                fprintf(stderr, "codegen error: line %d: tuple expressions are not supported\n", node->line);
+                exit(1);
+            }
+            fprintf(out, "((struct nb_unit){0})");
             break;
         case AST_STRING_LITERAL: {
             fprintf(out, "\"");
@@ -1013,6 +1073,11 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 int last = (j == node->data.block.count - 1);
                 int stmt_is_expr = is_expr && last;
                 
+                if (last && !is_expr && is_tail && codegen_is_void_call(stmt)) {
+                    codegen_node_ext(stmt, out, 1);
+                    fprintf(out, ";\n");
+                    continue;
+                }
                 if (last && !is_expr && is_tail) {
                     // Tail expression of a value-returning function body
                     if (stmt->type == AST_BINOP || 
@@ -1269,7 +1334,9 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             break;
         case AST_FIELD_ACCESS:
             codegen_node(node->data.field_access.receiver, out);
-            if (node->data.field_access.receiver->type == AST_IDENT && (strcmp(node->data.field_access.receiver->data.ident.name, "self") == 0 || strcmp(node->data.field_access.receiver->data.ident.name, "this") == 0)) fprintf(out, "->%s", node->data.field_access.field_name);
+            if (node->data.field_access.receiver->resolved_type &&
+                (node->data.field_access.receiver->resolved_type->kind == TYPE_REFERENCE || node->data.field_access.receiver->resolved_type->kind == TYPE_POINTER)) fprintf(out, "->%s", node->data.field_access.field_name);
+            else if (node->data.field_access.receiver->type == AST_IDENT && (strcmp(node->data.field_access.receiver->data.ident.name, "self") == 0 || strcmp(node->data.field_access.receiver->data.ident.name, "this") == 0)) fprintf(out, "->%s", node->data.field_access.field_name);
             else fprintf(out, ".%s", node->data.field_access.field_name);
             break;
         case AST_IF:

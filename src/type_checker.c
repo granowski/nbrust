@@ -11,6 +11,26 @@ static Type *tc_self_type = NULL;
 static const char *tc_generic_stack[128];
 static int tc_generic_top = 0;
 
+static char *tc_module_aliases[32];
+static int tc_module_alias_count = 0;
+
+// Records a module name made visible by a 'use' line (for example 'io' from 'use std::io;').
+void type_checker_add_module_alias(const char *name) {
+    for (int i = 0; i < tc_module_alias_count; i++) {
+        if (strcmp(tc_module_aliases[i], name) == 0) return;
+    }
+    if (tc_module_alias_count < 32) tc_module_aliases[tc_module_alias_count++] = strdup(name);
+}
+
+// Returns the length of the module alias prefix ('io::') of a path, or 0 when it has none.
+static size_t tc_module_alias_prefix(const char *path) {
+    for (int i = 0; i < tc_module_alias_count; i++) {
+        size_t n = strlen(tc_module_aliases[i]);
+        if (strncmp(path, tc_module_aliases[i], n) == 0 && path[n] == ':' && path[n + 1] == ':') return n + 2;
+    }
+    return 0;
+}
+
 static void tc_fail(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -48,7 +68,7 @@ static Type *parse_type_string(const char *type_name, int line) {
     if (strcmp(type_name, "f64") == 0) return type_primitive(PRIM_F64);
     if (strcmp(type_name, "i16") == 0) return type_primitive(PRIM_I16);
     if (strcmp(type_name, "u16") == 0) return type_primitive(PRIM_U16);
-    if (strcmp(type_name, "()") == 0) return type_primitive(PRIM_VOID);
+    if (strcmp(type_name, "()") == 0 || strcmp(type_name, "nb_unit") == 0) return type_primitive(PRIM_VOID);
     if (strcmp(type_name, "i32") == 0 || strcmp(type_name, "int") == 0) return type_primitive(PRIM_I32);
     if (strcmp(type_name, "i64") == 0 || strcmp(type_name, "long long") == 0) return type_primitive(PRIM_I64);
     if (strcmp(type_name, "u32") == 0 || strcmp(type_name, "unsigned int") == 0) return type_primitive(PRIM_U32);
@@ -126,6 +146,144 @@ static Type *parse_return_type(const char *type_name, int line) {
     return parse_type_string(type_name, line);
 }
 
+// Payload types of enum variants, keyed by "<Enum>_<Variant>". The type strings are parsed when a pattern is bound.
+typedef struct {
+    char *enum_name;
+    char *variant;
+    char **payload_types;
+    int payload_count;
+    char **generics;
+    int generic_count;
+} TcVariant;
+
+static TcVariant *tc_variants = NULL;
+static int tc_variant_count = 0;
+static int tc_variant_cap = 0;
+
+static void tc_register_variant(ASTNode *enum_node, ASTNode *variant) {
+    if (tc_variant_count >= tc_variant_cap) {
+        tc_variant_cap = tc_variant_cap ? tc_variant_cap * 2 : 64;
+        tc_variants = realloc(tc_variants, sizeof(TcVariant) * tc_variant_cap);
+    }
+    TcVariant *v = &tc_variants[tc_variant_count++];
+    v->enum_name = strdup(enum_node->data.enum_decl.name);
+    v->variant = strdup(variant->data.enum_variant.name);
+    int n = variant->data.enum_variant.field_count;
+    v->payload_count = n;
+    v->payload_types = n ? malloc(sizeof(char *) * n) : NULL;
+    for (int i = 0; i < n; i++) {
+        const char *tn = variant->data.enum_variant.fields[i]->data.param.type_name;
+        v->payload_types[i] = tn ? strdup(tn) : NULL;
+    }
+    int g = enum_node->data.enum_decl.generic_param_count;
+    v->generic_count = g;
+    v->generics = g ? malloc(sizeof(char *) * g) : NULL;
+    for (int i = 0; i < g; i++) v->generics[i] = strdup(enum_node->data.enum_decl.generic_params[i]);
+}
+
+// Finds the variant that a pattern name refers to. The name is either '<Enum>_<Variant>' or ends in '_<Variant>'
+// (for example 'Result_Ok' matched against the specialized enum 'Result_i32_Refstr').
+static TcVariant *tc_find_variant(const char *enum_name, const char *pattern_name) {
+    size_t elen = strlen(enum_name);
+    size_t plen = strlen(pattern_name);
+    TcVariant *best = NULL;
+    size_t best_len = 0;
+    for (int i = 0; i < tc_variant_count; i++) {
+        TcVariant *v = &tc_variants[i];
+        if (strcmp(v->enum_name, enum_name) != 0) continue;
+        size_t vlen = strlen(v->variant);
+        int match = 0;
+        if (plen == elen + 1 + vlen && strncmp(pattern_name, enum_name, elen) == 0 && pattern_name[elen] == '_' &&
+            strcmp(pattern_name + elen + 1, v->variant) == 0) match = 1;
+        else if (strcmp(pattern_name, v->variant) == 0) match = 1;
+        else if (plen > vlen + 1 && strcmp(pattern_name + plen - vlen, v->variant) == 0 && pattern_name[plen - vlen - 1] == '_') match = 1;
+        if (match && vlen >= best_len) {
+            best = v;
+            best_len = vlen;
+        }
+    }
+    return best;
+}
+
+static Type *tc_variant_payload_type(TcVariant *v, int index, int line) {
+    if (index >= v->payload_count || !v->payload_types[index]) {
+        tc_fail(line, "variant '%s::%s' has no payload at position %d", v->enum_name, v->variant, index);
+    }
+    int old = tc_push_generics(v->generics, v->generic_count);
+    Type *t = parse_type_string(v->payload_types[index], line);
+    tc_generic_top = old;
+    return t;
+}
+
+// Gives every name bound by 'pat' a type, derived from the type 't' of the value it is matched against.
+// Binding through a reference yields a reference to the payload, as in Rust's default binding modes.
+static void bind_pattern(ASTNode *pat, Type *t, int line) {
+    if (!pat) return;
+    int by_ref = 0;
+    int ref_mut = 0;
+    Type *value_t = t;
+    while (value_t && value_t->kind == TYPE_REFERENCE) {
+        by_ref = 1;
+        ref_mut = value_t->data.reference.is_mut;
+        value_t = value_t->data.reference.inner;
+    }
+    switch (pat->type) {
+        case AST_IDENT: {
+            const char *name = pat->data.ident.name;
+            if (!name || strcmp(name, "_") == 0) return;
+            // Capitalized names are variants or constants, not new bindings.
+            if (isupper((unsigned char)name[0])) return;
+            symbol_table_insert(current_table, name, t);
+            return;
+        }
+        case AST_PATTERN: {
+            for (int i = 0; i < pat->data.pattern.or_pattern_count; i++) bind_pattern(pat->data.pattern.or_patterns[i], t, line);
+            return;
+        }
+        case AST_UNOP: {
+            if (!pat->data.unop.op || strcmp(pat->data.unop.op, "&") != 0) {
+                tc_fail(pat->line ? pat->line : line, "unsupported unary operator in pattern");
+            }
+            if (t->kind != TYPE_REFERENCE && t->kind != TYPE_POINTER) {
+                tc_fail(pat->line ? pat->line : line, "reference pattern '&' used on a value of type %s", type_to_string(t));
+            }
+            Type *inner = t->kind == TYPE_REFERENCE ? t->data.reference.inner : t->data.pointer.inner;
+            bind_pattern(pat->data.unop.expr, inner, line);
+            return;
+        }
+        case AST_CALL: {
+            int pline = pat->line ? pat->line : line;
+            if (!value_t || value_t->kind != TYPE_ENUM) {
+                tc_fail(pline, "pattern '%s(...)' used on a value of type %s, which is not an enum",
+                        pat->data.call.name, t ? type_to_string(t) : "<unknown>");
+            }
+            TcVariant *v = tc_find_variant(value_t->data.enum_type.name, pat->data.call.name);
+            if (!v) tc_fail(pline, "enum '%s' has no variant matching pattern '%s'", value_t->data.enum_type.name, pat->data.call.name);
+            if (pat->data.call.arg_count != v->payload_count) {
+                tc_fail(pline, "pattern '%s' has %d fields but the variant has %d", pat->data.call.name, pat->data.call.arg_count, v->payload_count);
+            }
+            for (int i = 0; i < pat->data.call.arg_count; i++) {
+                Type *pt = tc_variant_payload_type(v, i, pline);
+                if (by_ref) pt = type_reference(pt, ref_mut);
+                bind_pattern(pat->data.call.args[i], pt, pline);
+            }
+            return;
+        }
+        case AST_TUPLE: {
+            if (pat->data.tuple.count == 0) return;
+            tc_fail(pat->line ? pat->line : line, "tuple patterns are not supported yet");
+            return;
+        }
+        case AST_LITERAL:
+        case AST_STRING_LITERAL:
+        case AST_CHAR_LITERAL:
+        case AST_BOOL_LITERAL:
+            return;
+        default:
+            tc_fail(pat->line ? pat->line : line, "unsupported pattern form (node kind %d)", (int)pat->type);
+    }
+}
+
 static Type *literal_type(ASTNode *node) {
     const char *v = node->data.literal.value;
     if (!v || !*v) tc_fail(node->line, "literal has no value");
@@ -185,6 +343,17 @@ void type_checker_declare(ASTNode *node) {
     } else if (node->type == AST_ENUM_DECL) {
         symbol_table_insert(current_table, node->data.enum_decl.name, type_enum(node->data.enum_decl.name));
     }
+}
+
+// Registers the signature of a specialized function so calls and method calls can resolve it before its body is checked.
+void type_checker_declare_function(ASTNode *node) {
+    if (!node || !current_table || node->type != AST_FUNC || !node->data.func.name) return;
+    if (node->data.func.generic_param_count > 0) return;
+    Type *ret_t = parse_return_type(node->data.func.return_type, node->line);
+    int pc = node->data.func.param_count;
+    Type **params = pc ? malloc(sizeof(Type *) * pc) : NULL;
+    for (int i = 0; i < pc; i++) params[i] = parse_type_string(node->data.func.params[i]->data.param.type_name, node->line);
+    symbol_table_insert(current_table, node->data.func.name, type_function(ret_t, params, pc));
 }
 
 static Type *check_node(ASTNode *node) {
@@ -331,8 +500,19 @@ static Type *check_node(ASTNode *node) {
                     // Pre-register method in impl scope
                     int method_generic_top = tc_push_generics(method->data.func.generic_params, method->data.func.generic_param_count);
                     Type *ret_t = parse_return_type(method->data.func.return_type, method->line);
+                    // Methods that take self record their parameter types so a call can tell how self is passed.
+                    Type **mparams = NULL;
+                    int mparam_count = 0;
+                    if (method->data.func.param_count > 0 && method->data.func.params[0]->data.param.name &&
+                        strcmp(method->data.func.params[0]->data.param.name, "self") == 0) {
+                        mparam_count = method->data.func.param_count;
+                        mparams = malloc(sizeof(Type *) * mparam_count);
+                        for (int j = 0; j < mparam_count; j++) {
+                            mparams[j] = parse_type_string(method->data.func.params[j]->data.param.type_name, method->line);
+                        }
+                    }
                     tc_generic_top = method_generic_top;
-                    Type *func_t = type_function(ret_t, NULL, 0);
+                    Type *func_t = type_function(ret_t, mparams, mparam_count);
                     symbol_table_insert(impl_scope, method->data.func.name, func_t);
                     method->resolved_type = func_t;
                 }
@@ -474,7 +654,19 @@ static Type *check_node(ASTNode *node) {
             Type *arm_t = type_primitive(PRIM_VOID);
             for (int i = 0; i < node->data.match_stmt.arm_count; i++) {
                 ASTNode *arm = node->data.match_stmt.arms[i];
+                SymbolTable *saved_table = current_table;
+                current_table = symbol_table_new(saved_table, "block");
+                current_table->is_block = 1;
+                if (arm->data.match_arm.or_patterns && arm->data.match_arm.or_pattern_count > 0) {
+                    for (int k = 0; k < arm->data.match_arm.or_pattern_count; k++) {
+                        bind_pattern(arm->data.match_arm.or_patterns[k], scrutinee_t, arm->line ? arm->line : node->line);
+                    }
+                } else {
+                    bind_pattern(arm->data.match_arm.pattern, scrutinee_t, arm->line ? arm->line : node->line);
+                }
+                if (arm->data.match_arm.guard_expr) check_node(arm->data.match_arm.guard_expr);
                 arm_t = check_node(arm->data.match_arm.body);
+                current_table = saved_table;
             }
             result = arm_t;
             break;
@@ -504,6 +696,12 @@ static Type *check_node(ASTNode *node) {
             break;
         }
         case AST_CALL: {
+            size_t alias_len = tc_module_alias_prefix(node->data.call.name);
+            if (alias_len > 0) {
+                char *stripped = strdup(node->data.call.name + alias_len);
+                free(node->data.call.name);
+                node->data.call.name = stripped;
+            }
             char *name = node->data.call.name;
             Symbol *s = symbol_table_lookup_path(current_table, name);
             Type *variant_enum = NULL;
@@ -582,6 +780,7 @@ static Type *check_node(ASTNode *node) {
         }
         case AST_FIELD_ACCESS: {
             Type *recv_t = check_node(node->data.field_access.receiver);
+            node->data.field_access.receiver->resolved_type = recv_t;
             Type *base_t = recv_t;
             if (base_t && base_t->kind == TYPE_REFERENCE) base_t = base_t->data.reference.inner;
             else if (base_t && base_t->kind == TYPE_POINTER) base_t = base_t->data.pointer.inner;
@@ -608,10 +807,7 @@ static Type *check_node(ASTNode *node) {
         case AST_METHOD_CALL: {
             Type *receiver_t = check_node(node->data.method_call.receiver);
             // Ensure receiver IDENT has the same type
-            if (node->data.method_call.receiver->type == AST_IDENT) {
-                node->data.method_call.receiver->resolved_type = receiver_t;
-//                fprintf(stderr, "DEBUG: METHOD_CALL receiver '%s' resolved to kind %d\n", node->data.method_call.receiver->data.ident.name, receiver_t->kind);
-            }
+            node->data.method_call.receiver->resolved_type = receiver_t;
             Type *inner_t = receiver_t;
             if (receiver_t->kind == TYPE_REFERENCE) inner_t = receiver_t->data.reference.inner;
             else if (receiver_t->kind == TYPE_POINTER) inner_t = receiver_t->data.pointer.inner;
@@ -638,6 +834,36 @@ static Type *check_node(ASTNode *node) {
                     }
                     if (m && m->type && m->type->kind == TYPE_FUNCTION) {
                         result = m->type->data.function.return_type;
+                        if (m->type->data.function.param_count > 0) {
+                            Type *self_t = m->type->data.function.params[0];
+                            const char *plain = m->name;
+                            size_t olen = strlen(owner_name);
+                            int prefixed = strncmp(plain, owner_name, olen) == 0 && plain[olen] == '_';
+                            char *full = malloc(olen + 1 + strlen(plain) + 1);
+                            if (prefixed) strcpy(full, plain);
+                            else sprintf(full, "%s_%s", owner_name, plain);
+                            node->data.method_call.resolved_func = full;
+                            node->data.method_call.self_by_ref = (self_t->kind == TYPE_REFERENCE || self_t->kind == TYPE_POINTER);
+                        }
+                    }
+                }
+                if (!result) {
+                    // Methods of a specialized generic type are registered as free functions named '<Type>_<method>'.
+                    const char *mname = node->data.method_call.method_name;
+                    size_t owner_len = strlen(owner_name);
+                    int already_prefixed = strncmp(mname, owner_name, owner_len) == 0 && mname[owner_len] == '_';
+                    char *full = malloc(owner_len + 1 + strlen(mname) + 1);
+                    if (already_prefixed) strcpy(full, mname);
+                    else sprintf(full, "%s_%s", owner_name, mname);
+                    Symbol *fs = symbol_table_lookup(current_table, full);
+                    if (fs && fs->type && fs->type->kind == TYPE_FUNCTION) {
+                        result = fs->type->data.function.return_type;
+                        Type *self_t = fs->type->data.function.param_count > 0 ? fs->type->data.function.params[0] : NULL;
+                        if (!self_t) tc_fail(node->line, "method '%s' has no self parameter", full);
+                        node->data.method_call.resolved_func = full;
+                        node->data.method_call.self_by_ref = (self_t->kind == TYPE_REFERENCE || self_t->kind == TYPE_POINTER);
+                    } else {
+                        free(full);
                     }
                 }
             }
@@ -760,6 +986,7 @@ static Type *check_node(ASTNode *node) {
                 char buf[256];
                 snprintf(buf, sizeof(buf), "%s_%s", node->data.enum_decl.name, variant->data.enum_variant.name);
                 symbol_table_insert(current_table, buf, t);
+                tc_register_variant(node, variant);
             }
             node->resolved_type = t;
             

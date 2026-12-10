@@ -853,6 +853,12 @@ static char *parse_type(Parser *p) {
         strcat(buf, "dyn ");
         consume(p, TOKEN_DYN);
     }
+    if (p->current.type == TOKEN_LPAREN) {
+        // The unit type '()'. Non-empty tuple types are not supported.
+        consume(p, TOKEN_LPAREN);
+        consume(p, TOKEN_RPAREN);
+        return strdup("()");
+    }
     if (p->current.type == TOKEN_STAR) {
         consume(p, TOKEN_STAR);
         if (p->current.type == TOKEN_MUT) {
@@ -864,6 +870,12 @@ static char *parse_type(Parser *p) {
         char *inner = parse_type(p);
         if (strcmp(inner, "char") == 0) {
             sprintf(buf, "const char*");
+        } else if (inner[0] == '&') {
+            // A trailing '*' would read as a pointer inside the reference, so keep the prefix form for a pointer to a reference.
+            char temp[256];
+            int is_const = strncmp(buf, "const ", 6) == 0;
+            snprintf(temp, sizeof(temp), "*%s %s", is_const ? "const" : "mut", inner);
+            strcpy(buf, temp);
         } else {
             char temp[256];
             snprintf(temp, sizeof(temp), "%s%s*", buf, inner);
@@ -939,6 +951,11 @@ static char *parse_type(Parser *p) {
                 if (p->current.type == TOKEN_GT) break;
 
                 char *arg = parse_type(p);
+                // The unit type as a generic argument becomes the named struct 'nb_unit' so it can be mangled and emitted.
+                if (strcmp(arg, "()") == 0) {
+                    free(arg);
+                    arg = strdup("nb_unit");
+                }
                 if (p->current.type == TOKEN_EQUAL) {
                     consume(p, TOKEN_EQUAL);
                     char *val = parse_type(p);
@@ -1480,6 +1497,14 @@ static ASTNode *parse_primary(Parser *p, int allow_struct_init) {
         return parse_block(p);
     } else if (p->current.type == TOKEN_LPAREN) {
         consume(p, TOKEN_LPAREN);
+        if (p->current.type == TOKEN_RPAREN) {
+            // The unit value '()'.
+            consume(p, TOKEN_RPAREN);
+            ASTNode *unit = ast_new(AST_TUPLE);
+            unit->data.tuple.elements = NULL;
+            unit->data.tuple.count = 0;
+            return unit;
+        }
         ASTNode *expr = parse_expression(p);
         consume(p, TOKEN_RPAREN);
         return expr;
