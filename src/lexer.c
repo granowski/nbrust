@@ -107,7 +107,13 @@ Token lexer_next_token(Lexer *l) {
         int body = l->pos;
         if (peek(l) == '\\') {
             advance(l);
-            if (peek(l) != '\0') advance(l);
+            if (peek(l) == 'x') {
+                advance(l);
+                if (peek(l) != '\0') advance(l);
+                if (peek(l) != '\0') advance(l);
+            } else if (peek(l) != '\0') {
+                advance(l);
+            }
         } else if (peek(l) != '\0' && peek(l) != '\'') {
             advance(l);
         }

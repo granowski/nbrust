@@ -10,6 +10,8 @@ typedef enum {
     TYPE_TRAIT,
     TYPE_POINTER,
     TYPE_REFERENCE,
+    TYPE_ARRAY,
+    TYPE_SLICE,
     TYPE_FUNCTION,
     TYPE_GENERIC,
     TYPE_ASSOCIATED,
@@ -30,6 +32,7 @@ typedef enum {
     PRIM_F32,
     PRIM_F64,
     PRIM_BOOL,
+    PRIM_CHAR,
     PRIM_STR,
     PRIM_VOID
 } PrimitiveType;
@@ -56,6 +59,13 @@ typedef struct Type {
             int is_mut;
         } reference;
         struct {
+            struct Type *inner;
+            int length;
+        } array;
+        struct {
+            struct Type *inner;
+        } slice;
+        struct {
             struct Type *return_type;
             struct Type **params;
             int param_count;
@@ -79,6 +89,8 @@ Type *type_enum(const char *name);
 Type *type_trait(const char *name);
 Type *type_pointer(Type *inner, int is_mut);
 Type *type_reference(Type *inner, int is_mut);
+Type *type_array(Type *inner, int length);
+Type *type_slice(Type *inner);
 Type *type_function(Type *ret, Type **params, int count);
 Type *type_generic(const char *name);
 void type_free(Type *type);

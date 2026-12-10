@@ -396,6 +396,25 @@ ASTNode *ast_clone(ASTNode *node) {
             new_node->data.cast.expr = ast_clone(node->data.cast.expr);
             new_node->data.cast.type_name = safe_strdup(node->data.cast.type_name);
             break;
+        case AST_ARRAY_LITERAL:
+            new_node->data.array_literal.count = node->data.array_literal.count;
+            new_node->data.array_literal.elements = malloc(sizeof(ASTNode*) * (node->data.array_literal.count > 0 ? node->data.array_literal.count : 1));
+            for (int i = 0; i < node->data.array_literal.count; i++) new_node->data.array_literal.elements[i] = ast_clone(node->data.array_literal.elements[i]);
+            break;
+        case AST_INDEX:
+            new_node->data.index.base = ast_clone(node->data.index.base);
+            new_node->data.index.index = ast_clone(node->data.index.index);
+            break;
+        case AST_CLOSURE:
+            new_node->data.closure.param_count = node->data.closure.param_count;
+            new_node->data.closure.params = malloc(sizeof(ASTNode*) * (node->data.closure.param_count > 0 ? node->data.closure.param_count : 1));
+            new_node->data.closure.pattern_ref = malloc(sizeof(int) * (node->data.closure.param_count > 0 ? node->data.closure.param_count : 1));
+            for (int i = 0; i < node->data.closure.param_count; i++) {
+                new_node->data.closure.params[i] = ast_clone(node->data.closure.params[i]);
+                new_node->data.closure.pattern_ref[i] = node->data.closure.pattern_ref[i];
+            }
+            new_node->data.closure.body = ast_clone(node->data.closure.body);
+            break;
         case AST_PATTERN:
             new_node->data.pattern.or_patterns = malloc(sizeof(ASTNode*) * node->data.pattern.or_pattern_count);
             new_node->data.pattern.or_pattern_count = node->data.pattern.or_pattern_count;
@@ -699,6 +718,20 @@ void ast_free(ASTNode *node) {
             ast_free(node->data.cast.expr);
             free(node->data.cast.type_name);
             break;
+        case AST_ARRAY_LITERAL:
+            for (int i = 0; i < node->data.array_literal.count; i++) ast_free(node->data.array_literal.elements[i]);
+            free(node->data.array_literal.elements);
+            break;
+        case AST_INDEX:
+            ast_free(node->data.index.base);
+            ast_free(node->data.index.index);
+            break;
+        case AST_CLOSURE:
+            for (int i = 0; i < node->data.closure.param_count; i++) ast_free(node->data.closure.params[i]);
+            free(node->data.closure.params);
+            free(node->data.closure.pattern_ref);
+            ast_free(node->data.closure.body);
+            break;
         case AST_PATTERN:
             for (int i = 0; i < node->data.pattern.or_pattern_count; i++) {
                 ast_free(node->data.pattern.or_patterns[i]);
@@ -727,7 +760,15 @@ static void parse_generic_params_with_bounds(Parser *p, char ***names, ASTNode *
     *bounds_counts = malloc(sizeof(int) * 10);
     *count = 0;
     while (p->current.type != TOKEN_GT && p->current.type != TOKEN_EOF) {
-        if (p->current.type == TOKEN_IDENT) {
+        if (p->current.type == TOKEN_LIFETIME) {
+            consume(p, TOKEN_LIFETIME);
+            if (p->current.type == TOKEN_COLON) {
+                consume(p, TOKEN_COLON);
+                while (p->current.type == TOKEN_LIFETIME || p->current.type == TOKEN_PLUS) {
+                    consume(p, p->current.type);
+                }
+            }
+        } else if (p->current.type == TOKEN_IDENT) {
             (*names)[*count] = strdup(p->current.text);
             consume(p, TOKEN_IDENT);
             
@@ -786,12 +827,15 @@ static void parse_where_clause(Parser *p, ASTNode ***clauses, int *count) {
     }
 }
 
+int parser_error_count = 0;
+
 void real_consume(Parser *p, TokenType type, int call_line, const char *type_name) {
     if (p->current.type == type) {
         token_free(p->current);
         p->current = p->next;
         p->next = lexer_next_token(p->lexer);
     } else {
+        parser_error_count++;
         fprintf(stderr, "Unexpected token '%s' (type %d), expected %s (%d) at line %d (called from %d)\n", 
                p->current.text ? p->current.text : "NULL", p->current.type, type_name, type, p->current.line, call_line);
         fflush(stderr);
@@ -875,7 +919,7 @@ static char *parse_type(Parser *p) {
         } else if (strcmp(type_name, "u8") == 0) {
             strcat(buf, "unsigned char");
         } else if (strcmp(type_name, "str") == 0) {
-            strcat(buf, "char");
+            strcat(buf, "str");
         } else if (p->current.type == TOKEN_LT) {
             // Generic type or Box<T>
             consume(p, TOKEN_LT);
@@ -954,8 +998,17 @@ static char *parse_type(Parser *p) {
     } else if (p->current.type == TOKEN_LBRACKET) {
         consume(p, TOKEN_LBRACKET);
         char *inner = parse_type(p);
-        consume(p, TOKEN_RBRACKET);
-        sprintf(buf, "%s[]", inner);
+        if (p->current.type == TOKEN_SEMICOLON) {
+            consume(p, TOKEN_SEMICOLON);
+            char *len_text = strdup(p->current.text);
+            consume(p, p->current.type);
+            consume(p, TOKEN_RBRACKET);
+            snprintf(buf, sizeof(buf), "[%s; %s]", inner, len_text);
+            free(len_text);
+        } else {
+            consume(p, TOKEN_RBRACKET);
+            snprintf(buf, sizeof(buf), "[%s]", inner);
+        }
         free(inner);
     }
     return strdup(buf);
@@ -1057,6 +1110,18 @@ static ASTNode *parse_single_pattern_internal(Parser *p) {
         return node;
     }
 
+    if (p->current.type == TOKEN_AMP) {
+        // Reference pattern '&pat' (or '&mut pat') binds the value behind a reference.
+        consume(p, TOKEN_AMP);
+        if (p->current.type == TOKEN_MUT) consume(p, TOKEN_MUT);
+        ASTNode *inner = parse_single_pattern_internal(p);
+        if (!inner) return NULL;
+        ASTNode *node = ast_new(AST_UNOP);
+        node->data.unop.op = strdup("&");
+        node->data.unop.expr = inner;
+        return node;
+    }
+
     if (p->current.type != TOKEN_IDENT) {
         return NULL;
     }
@@ -1089,7 +1154,15 @@ static ASTNode *parse_single_pattern_internal(Parser *p) {
                 capacity *= 2;
                 args = realloc(args, sizeof(ASTNode*) * capacity);
             }
-            args[arg_count++] = parse_pattern(p);
+            ASTNode *arg_pattern = parse_pattern(p);
+            if (!arg_pattern) {
+                parser_error_count++;
+                fprintf(stderr, "Unsupported pattern '%s' in argument list of '%s' at line %d\n", p->current.text ? p->current.text : "NULL", name, p->current.line);
+                fflush(stderr);
+                consume(p, p->current.type);
+                continue;
+            }
+            args[arg_count++] = arg_pattern;
             if (p->current.type == TOKEN_COMMA) {
                 consume(p, TOKEN_COMMA);
             }
@@ -1421,18 +1494,149 @@ static ASTNode *parse_primary(Parser *p, int allow_struct_init) {
         consume(p, TOKEN_INT);
         return node;
     } else if (p->current.type == TOKEN_CHAR) {
-        ASTNode *node = ast_new(AST_STRING_LITERAL);
-        node->data.string_literal.value = strdup(p->current.text);
+        ASTNode *node = ast_new(AST_CHAR_LITERAL);
+        const char *t = p->current.text;
+        int value = (unsigned char)t[0];
+        if (t[0] == '\\') {
+            switch (t[1]) {
+                case 'n': value = '\n'; break;
+                case 't': value = '\t'; break;
+                case 'r': value = '\r'; break;
+                case '0': value = 0; break;
+                case '\\': value = '\\'; break;
+                case '\'': value = '\''; break;
+                case '"': value = '"'; break;
+                case 'x': value = (int)strtol(t + 2, NULL, 16); break;
+                default: value = (unsigned char)t[1]; break;
+            }
+        }
+        node->data.char_literal.value = value;
         consume(p, TOKEN_CHAR);
         return node;
+    } else if (p->current.type == TOKEN_LBRACKET) {
+        consume(p, TOKEN_LBRACKET);
+        int capacity = 8;
+        ASTNode **elements = malloc(sizeof(ASTNode*) * capacity);
+        int count = 0;
+        while (p->current.type != TOKEN_RBRACKET && p->current.type != TOKEN_EOF) {
+            if (count >= capacity) {
+                capacity *= 2;
+                elements = realloc(elements, sizeof(ASTNode*) * capacity);
+            }
+            elements[count++] = parse_expression(p);
+            if (p->current.type == TOKEN_COMMA) consume(p, TOKEN_COMMA);
+            else break;
+        }
+        consume(p, TOKEN_RBRACKET);
+        ASTNode *node = ast_new(AST_ARRAY_LITERAL);
+        node->data.array_literal.elements = elements;
+        node->data.array_literal.count = count;
+        return node;
+    } else if (p->current.type == TOKEN_PIPE || p->current.type == TOKEN_BAR || p->current.type == TOKEN_BAR_BAR) {
+        int capacity = 4;
+        ASTNode **cparams = malloc(sizeof(ASTNode*) * capacity);
+        int *crefs = malloc(sizeof(int) * capacity);
+        int ccount = 0;
+        if (p->current.type == TOKEN_BAR_BAR) {
+            consume(p, TOKEN_BAR_BAR);
+        } else {
+            consume(p, p->current.type);
+            while (p->current.type != TOKEN_PIPE && p->current.type != TOKEN_BAR && p->current.type != TOKEN_EOF) {
+                if (ccount >= capacity) {
+                    capacity *= 2;
+                    cparams = realloc(cparams, sizeof(ASTNode*) * capacity);
+                    crefs = realloc(crefs, sizeof(int) * capacity);
+                }
+                int by_ref = 0;
+                if (p->current.type == TOKEN_AMP) {
+                    consume(p, TOKEN_AMP);
+                    by_ref = 1;
+                }
+                ASTNode *param = ast_new(AST_PARAM);
+                param->data.param.name = strdup(p->current.text);
+                param->data.param.type_name = NULL;
+                consume(p, TOKEN_IDENT);
+                if (p->current.type == TOKEN_COLON) {
+                    consume(p, TOKEN_COLON);
+                    param->data.param.type_name = parse_type(p);
+                }
+                cparams[ccount] = param;
+                crefs[ccount] = by_ref;
+                ccount++;
+                if (p->current.type == TOKEN_COMMA) consume(p, TOKEN_COMMA);
+                else break;
+            }
+            consume(p, p->current.type == TOKEN_BAR ? TOKEN_BAR : TOKEN_PIPE);
+        }
+        ASTNode *body = parse_expression(p);
+        ASTNode *node = ast_new(AST_CLOSURE);
+        node->data.closure.params = cparams;
+        node->data.closure.pattern_ref = crefs;
+        node->data.closure.param_count = ccount;
+        node->data.closure.body = body;
+        return node;
+    } else if (p->current.type == TOKEN_RETURN) {
+        consume(p, TOKEN_RETURN);
+        ASTNode *value = NULL;
+        if (p->current.type != TOKEN_COMMA && p->current.type != TOKEN_SEMICOLON && p->current.type != TOKEN_RBRACE && p->current.type != TOKEN_RPAREN) {
+            value = parse_expression(p);
+        }
+        ASTNode *node = ast_new(AST_RETURN);
+        node->data.ret_stmt.value = value;
+        return node;
+    } else if (p->current.type == TOKEN_LOOP) {
+        goto if_match_expr;
     } else {
         // Fallthrough or error
     }
 
 if_match_expr:
+    if (p->current.type == TOKEN_LOOP) {
+        // 'loop { ... }' is lowered to 'while true { ... }'
+        consume(p, TOKEN_LOOP);
+        ASTNode *body = parse_block(p);
+        ASTNode *cond = ast_new(AST_BOOL_LITERAL);
+        cond->data.bool_literal.value = 1;
+        ASTNode *node = ast_new(AST_WHILE);
+        node->data.while_loop.condition = cond;
+        node->data.while_loop.body = body;
+        return node;
+    }
+    if (p->current.type == TOKEN_IF && p->next.type == TOKEN_LET) {
+        // 'if let PAT = EXPR { A } else { B }' is lowered to 'match EXPR { PAT => { A }, _ => { B } }'
+        consume(p, TOKEN_IF);
+        consume(p, TOKEN_LET);
+        ASTNode *pattern = parse_pattern(p);
+        consume(p, TOKEN_EQUAL);
+        ASTNode *scrutinee = parse_expression_no_struct(p);
+        ASTNode *then_branch = parse_block(p);
+        ASTNode *else_branch = NULL;
+        if (p->current.type == TOKEN_ELSE) {
+            consume(p, TOKEN_ELSE);
+            if (p->current.type == TOKEN_IF) else_branch = parse_statement(p);
+            else else_branch = parse_block(p);
+        }
+        if (!else_branch) else_branch = ast_new(AST_BLOCK);
+        ASTNode **arms = malloc(sizeof(ASTNode*) * 2);
+        ASTNode *arm1 = ast_new(AST_MATCH_ARM);
+        arm1->data.match_arm.pattern = pattern;
+        arm1->data.match_arm.body = then_branch;
+        ASTNode *wild = ast_new(AST_IDENT);
+        wild->data.ident.name = strdup("_");
+        ASTNode *arm2 = ast_new(AST_MATCH_ARM);
+        arm2->data.match_arm.pattern = wild;
+        arm2->data.match_arm.body = else_branch;
+        arms[0] = arm1;
+        arms[1] = arm2;
+        ASTNode *node = ast_new(AST_MATCH);
+        node->data.match_stmt.expr = scrutinee;
+        node->data.match_stmt.arms = arms;
+        node->data.match_stmt.arm_count = 2;
+        return node;
+    }
     if (p->current.type == TOKEN_IF) {
         consume(p, TOKEN_IF);
-        ASTNode *condition = parse_expression(p);
+        ASTNode *condition = parse_expression_no_struct(p);
         ASTNode *then_branch = parse_block(p);
         ASTNode *else_branch = NULL;
         if (p->current.type == TOKEN_ELSE) {
@@ -1450,7 +1654,7 @@ if_match_expr:
         return node;
     } else if (p->current.type == TOKEN_WHILE) {
         consume(p, TOKEN_WHILE);
-        ASTNode *condition = parse_expression(p);
+        ASTNode *condition = parse_expression_no_struct(p);
         ASTNode *body = parse_block(p);
         ASTNode *node = ast_new(AST_WHILE);
         node->data.while_loop.condition = condition;
@@ -1501,6 +1705,7 @@ if_match_expr:
 
             if (p->current.type == TOKEN_FAT_ARROW) consume(p, TOKEN_FAT_ARROW);
             else {
+                 parser_error_count++;
                  fprintf(stderr, "Expected => at line %d, got %d ('%s')\n", p->current.line, p->current.type, p->current.text);
                  lexer_next_token(p->lexer);
                  p->current = p->next;
@@ -1536,6 +1741,7 @@ if_match_expr:
         return node;
     }
     
+    parser_error_count++;
     fprintf(stderr, "Unexpected token in parse_primary: type %d ('%s') at line %d\n", p->current.type, p->current.text ? p->current.text : "NULL", p->current.line);
     fflush(stderr);
     Token t = p->current;
@@ -1549,22 +1755,24 @@ if_match_expr:
 
 static int get_precedence(TokenType type) {
     switch (type) {
-        case TOKEN_DOT: return 8;
-        case TOKEN_AMP: return 7;
+        case TOKEN_DOT: return 10;
+        case TOKEN_AMP: return 9;
         case TOKEN_EQUAL: return 1;
-        case TOKEN_BAR_BAR: return 2;
-        case TOKEN_AMP_AMP: return 3;
+        case TOKEN_DOT_DOT:
+        case TOKEN_DOT_DOT_EQ: return 2;
+        case TOKEN_BAR_BAR: return 3;
+        case TOKEN_AMP_AMP: return 4;
         case TOKEN_EQ_EQ:
-        case TOKEN_BANG_EQ: return 4;
+        case TOKEN_BANG_EQ: return 5;
         case TOKEN_LT:
         case TOKEN_LT_EQ:
         case TOKEN_GT:
-        case TOKEN_GT_EQ: return 5;
+        case TOKEN_GT_EQ: return 6;
         case TOKEN_PLUS:
-        case TOKEN_MINUS: return 6;
+        case TOKEN_MINUS: return 8;
         case TOKEN_STAR:
         case TOKEN_SLASH:
-        case TOKEN_MOD_OP: return 7;
+        case TOKEN_MOD_OP: return 9;
         default: return 0;
     }
 }
@@ -1587,12 +1795,9 @@ static ASTNode *parse_postfix_as(Parser *p, int allow_struct_init, int allow_as)
             consume(p, TOKEN_LBRACKET);
             ASTNode *index = parse_expression(p);
             consume(p, TOKEN_RBRACKET);
-            ASTNode *node = ast_new(AST_METHOD_CALL);
-            node->data.method_call.receiver = left;
-            node->data.method_call.method_name = strdup("index");
-            node->data.method_call.args = malloc(sizeof(ASTNode*));
-            node->data.method_call.args[0] = index;
-            node->data.method_call.arg_count = 1;
+            ASTNode *node = ast_new(AST_INDEX);
+            node->data.index.base = left;
+            node->data.index.index = index;
             left = node;
             continue;
         }
@@ -1671,18 +1876,44 @@ static ASTNode *parse_unary(Parser *p, int allow_struct_init) {
     return parse_unary_as(p, allow_struct_init, 1);
 }
 
+// True when the next token starts exactly where the current one ends, on the same line.
+static int tokens_adjacent(Parser *p) {
+    return p->next.line == p->current.line && p->next.col == p->current.col + (int)strlen(p->current.text);
+}
+
 static ASTNode *parse_expression_precedence(Parser *p, int min_precedence, int allow_struct_init) {
     ASTNode *left = parse_unary(p, allow_struct_init);
 
     while (1) {
         int precedence = get_precedence(p->current.type);
+        char *op = NULL;
+        int extra_token = 0;
+        if ((p->current.type == TOKEN_PLUS || p->current.type == TOKEN_MINUS || p->current.type == TOKEN_STAR ||
+             p->current.type == TOKEN_SLASH || p->current.type == TOKEN_MOD_OP) &&
+            p->next.type == TOKEN_EQUAL && tokens_adjacent(p)) {
+            // Compound assignment: +=, -=, *=, /=, %=
+            precedence = 1;
+            op = malloc(3);
+            snprintf(op, 3, "%s=", p->current.text);
+            extra_token = 1;
+        } else if (p->current.type == TOKEN_GT && p->next.type == TOKEN_GT && tokens_adjacent(p)) {
+            precedence = 7;
+            op = strdup(">>");
+            extra_token = 1;
+        } else if (p->current.type == TOKEN_LT && p->next.type == TOKEN_LT && tokens_adjacent(p)) {
+            precedence = 7;
+            op = strdup("<<");
+            extra_token = 1;
+        }
         if (precedence == 0 || precedence < min_precedence || p->current.type == TOKEN_DOT) {
+            free(op);
             break;
         }
 
         TokenType type = p->current.type;
-        char *op = strdup(p->current.text);
+        if (!op) op = strdup(p->current.text);
         consume(p, type);
+        if (extra_token) consume(p, p->current.type);
 
         ASTNode *right = parse_expression_precedence(p, precedence + 1, allow_struct_init);
 
@@ -1720,7 +1951,7 @@ ASTNode *parse_statement(Parser *p) {
         return stmt;
     }
     
-    if (p->current.type == TOKEN_IF || p->current.type == TOKEN_WHILE || p->current.type == TOKEN_MATCH || p->current.type == TOKEN_LBRACE || p->current.type == TOKEN_FOR) {
+    if (p->current.type == TOKEN_IF || p->current.type == TOKEN_WHILE || p->current.type == TOKEN_LOOP || p->current.type == TOKEN_MATCH || p->current.type == TOKEN_LBRACE || p->current.type == TOKEN_FOR) {
         return parse_primary(p, 1);
     }
 
@@ -1948,14 +2179,20 @@ ASTNode *parse_use(Parser *p) {
     int capacity = 512;
     char *path = malloc(capacity);
     path[0] = '\0';
-    while (p->current.type == TOKEN_IDENT || p->current.type == TOKEN_COLON_COLON || p->current.type == TOKEN_STAR) {
-        if (strlen(path) + strlen(p->current.text) + 1 >= capacity) {
+    int brace_depth = 0;
+    while (p->current.type == TOKEN_IDENT || p->current.type == TOKEN_COLON_COLON || p->current.type == TOKEN_STAR ||
+           p->current.type == TOKEN_SELF_LOWER || p->current.type == TOKEN_SELF_UPPER || p->current.type == TOKEN_CRATE ||
+           p->current.type == TOKEN_LBRACE || (brace_depth > 0 && (p->current.type == TOKEN_RBRACE || p->current.type == TOKEN_COMMA || p->current.type == TOKEN_AS))) {
+        if (strlen(path) + strlen(p->current.text) + 2 >= capacity) {
             capacity *= 2;
             path = realloc(path, capacity);
         }
+        if (p->current.type == TOKEN_LBRACE) brace_depth++;
+        if (p->current.type == TOKEN_RBRACE) brace_depth--;
         strcat(path, p->current.text);
+        if (p->current.type == TOKEN_COMMA || p->current.type == TOKEN_AS) strcat(path, " ");
         consume(p, p->current.type);
-        if (p->current.type == TOKEN_SEMICOLON) break;
+        if (brace_depth == 0 && p->current.type == TOKEN_SEMICOLON) break;
     }
     consume(p, TOKEN_SEMICOLON);
     

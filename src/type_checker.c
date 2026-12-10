@@ -1,20 +1,62 @@
 #include "type_checker.h"
 #include "types.h"
+#include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static SymbolTable *current_table = NULL;
+static Type *tc_self_type = NULL;
+static const char *tc_generic_stack[128];
+static int tc_generic_top = 0;
 
-static Type *parse_type_string(const char *type_name) {
-    if (!type_name) return type_primitive(PRIM_I32);
+static void tc_fail(int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "type error: line %d: ", line);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    exit(1);
+}
+
+static int tc_push_generics(char **names, int count) {
+    int old = tc_generic_top;
+    for (int i = 0; i < count && tc_generic_top < 128; i++) tc_generic_stack[tc_generic_top++] = names[i];
+    return old;
+}
+
+static int tc_is_generic_name(const char *name) {
+    for (int i = 0; i < tc_generic_top; i++) {
+        if (tc_generic_stack[i] && strcmp(tc_generic_stack[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static Type *parse_type_string(const char *type_name, int line) {
+    if (!type_name) tc_fail(line, "missing type name");
+    if (strcmp(type_name, "Self") == 0) {
+        if (!tc_self_type) tc_fail(line, "'Self' used outside of an impl block");
+        return tc_self_type;
+    }
+    if (strncmp(type_name, "mut Self", 8) == 0 && type_name[8] == '\0') {
+        if (!tc_self_type) tc_fail(line, "'Self' used outside of an impl block");
+        return tc_self_type;
+    }
+    if (strcmp(type_name, "f32") == 0) return type_primitive(PRIM_F32);
+    if (strcmp(type_name, "f64") == 0) return type_primitive(PRIM_F64);
+    if (strcmp(type_name, "i16") == 0) return type_primitive(PRIM_I16);
+    if (strcmp(type_name, "u16") == 0) return type_primitive(PRIM_U16);
+    if (strcmp(type_name, "()") == 0) return type_primitive(PRIM_VOID);
     if (strcmp(type_name, "i32") == 0 || strcmp(type_name, "int") == 0) return type_primitive(PRIM_I32);
     if (strcmp(type_name, "i64") == 0 || strcmp(type_name, "long long") == 0) return type_primitive(PRIM_I64);
     if (strcmp(type_name, "u32") == 0 || strcmp(type_name, "unsigned int") == 0) return type_primitive(PRIM_U32);
     if (strcmp(type_name, "u64") == 0 || strcmp(type_name, "unsigned long long") == 0) return type_primitive(PRIM_U64);
     if (strcmp(type_name, "usize") == 0 || strcmp(type_name, "size_t") == 0) return type_primitive(PRIM_USIZE);
     if (strcmp(type_name, "isize") == 0 || strcmp(type_name, "ssize_t") == 0) return type_primitive(PRIM_ISIZE);
-    if (strcmp(type_name, "i8") == 0 || strcmp(type_name, "char") == 0) return type_primitive(PRIM_I8);
+    if (strcmp(type_name, "i8") == 0) return type_primitive(PRIM_I8);
+    if (strcmp(type_name, "char") == 0) return type_primitive(PRIM_CHAR);
     if (strcmp(type_name, "u8") == 0 || strcmp(type_name, "unsigned char") == 0) return type_primitive(PRIM_U8);
     if (strcmp(type_name, "bool") == 0) return type_primitive(PRIM_BOOL);
     if (strcmp(type_name, "&str") == 0) return type_primitive(PRIM_STR);
@@ -22,22 +64,128 @@ static Type *parse_type_string(const char *type_name) {
     
     if (type_name[0] == '&') {
         int is_mut = (strncmp(type_name + 1, "mut ", 4) == 0);
-        return type_reference(parse_type_string(type_name + 1 + (is_mut ? 4 : 0)), is_mut);
+        return type_reference(parse_type_string(type_name + 1 + (is_mut ? 4 : 0), line), is_mut);
     }
     
     if (type_name[0] == '*') {
         int is_mut = (strncmp(type_name + 1, "mut ", 4) == 0);
-        return type_pointer(parse_type_string(type_name + 1 + (is_mut ? 4 : (strncmp(type_name+1, "const ", 6) == 0 ? 6 : 0))), is_mut);
+        return type_pointer(parse_type_string(type_name + 1 + (is_mut ? 4 : (strncmp(type_name+1, "const ", 6) == 0 ? 6 : 0)), line), is_mut);
     }
+
+    // C-style spellings produced by the parser: 'const char*' is a pointer to C char, 'X*' a pointer to X, 'X[]' a slice passed as a pointer to X.
+    size_t tlen = strlen(type_name);
+    if (strcmp(type_name, "const char*") == 0) return type_pointer(type_primitive(PRIM_I8), 0);
+    if (tlen > 1 && type_name[tlen - 1] == '*') {
+        char *inner = strndup(type_name, tlen - 1);
+        int is_const = strncmp(inner, "const ", 6) == 0;
+        Type *inner_t = parse_type_string(inner + (is_const ? 6 : 0), line);
+        free(inner);
+        return type_pointer(inner_t, !is_const);
+    }
+    if (type_name[0] == '[' && type_name[tlen - 1] == ']') {
+        // '[T]' is a slice and '[T; N]' is an array. Find the top-level ';' that separates the element type from the length.
+        char *body = strndup(type_name + 1, tlen - 2);
+        int depth = 0;
+        char *semi = NULL;
+        for (char *c = body; *c; c++) {
+            if (*c == '[' || *c == '<' || *c == '(') depth++;
+            else if (*c == ']' || *c == '>' || *c == ')') depth--;
+            else if (*c == ';' && depth == 0) semi = c;
+        }
+        Type *result_t;
+        if (semi) {
+            *semi = '\0';
+            char *len_text = semi + 1;
+            while (*len_text == ' ') len_text++;
+            char *end = NULL;
+            long length = strtol(len_text, &end, 10);
+            if (end == len_text || *end != '\0' || length < 0) {
+                tc_fail(line, "array length '%s' must be an integer literal", len_text);
+            }
+            result_t = type_array(parse_type_string(body, line), (int)length);
+        } else {
+            result_t = type_slice(parse_type_string(body, line));
+        }
+        free(body);
+        return result_t;
+    }
+
+    if (tc_is_generic_name(type_name)) return type_generic(type_name);
 
     // Check symbol table for structs/enums
     Symbol *s = symbol_table_lookup(current_table, type_name);
-    if (s) return s->type;
+    if (s && s->type) return s->type;
 
-    return type_struct(type_name);
+    tc_fail(line, "unknown type '%s'", type_name);
+    return NULL;
+}
+
+// A missing return type means the function returns unit, per the Rust language rules.
+static Type *parse_return_type(const char *type_name, int line) {
+    if (!type_name) return type_primitive(PRIM_VOID);
+    return parse_type_string(type_name, line);
+}
+
+static Type *literal_type(ASTNode *node) {
+    const char *v = node->data.literal.value;
+    if (!v || !*v) tc_fail(node->line, "literal has no value");
+    const char *d = v;
+    if (*d == '-') d++;
+    if (!isdigit((unsigned char)*d)) tc_fail(node->line, "cannot determine the type of literal '%s'", v);
+    static const struct { const char *suffix; PrimitiveType prim; } suffixes[] = {
+        {"usize", PRIM_USIZE}, {"isize", PRIM_ISIZE}, {"i32", PRIM_I32}, {"i64", PRIM_I64},
+        {"u32", PRIM_U32}, {"u64", PRIM_U64}, {"i16", PRIM_I16}, {"u16", PRIM_U16},
+        {"i8", PRIM_I8}, {"u8", PRIM_U8}, {"f32", PRIM_F32}, {"f64", PRIM_F64}
+    };
+    size_t len = strlen(v);
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        size_t sl = strlen(suffixes[i].suffix);
+        if (len > sl && strcmp(v + len - sl, suffixes[i].suffix) == 0) return type_primitive(suffixes[i].prim);
+    }
+    // Unsuffixed literals use the Rust defaults: f64 for floats, i32 for integers.
+    if (strchr(v, '.')) return type_primitive(PRIM_F64);
+    return type_primitive(PRIM_I32);
 }
 
 static Type *check_node(ASTNode *node);
+
+// Returns the unsuffixed numeric literal that ends a branch, or NULL.
+static ASTNode *tail_literal(ASTNode *node) {
+    while (node && node->type == AST_BLOCK && node->data.block.count > 0) node = node->data.block.statements[node->data.block.count - 1];
+    if (node && node->type == AST_LITERAL && node->data.literal.value) {
+        size_t n = strlen(node->data.literal.value);
+        if (n > 0 && isdigit((unsigned char)node->data.literal.value[n - 1])) return node;
+    }
+    return NULL;
+}
+
+// An array may be used where a slice is expected, and a reference to an array where a reference to a slice is expected.
+static int type_assignable(Type *expected, Type *actual) {
+    if (!expected || !actual) return 0;
+    if (type_equals(expected, actual)) return 1;
+    if (expected->kind == TYPE_SLICE && actual->kind == TYPE_ARRAY) {
+        return type_equals(expected->data.slice.inner, actual->data.array.inner);
+    }
+    if (expected->kind == TYPE_REFERENCE && actual->kind == TYPE_REFERENCE) {
+        return type_assignable(expected->data.reference.inner, actual->data.reference.inner);
+    }
+    return 0;
+}
+
+static int is_numeric_type(Type *t) {
+    return t && t->kind == TYPE_PRIMITIVE && t->data.primitive != PRIM_BOOL && t->data.primitive != PRIM_STR &&
+           t->data.primitive != PRIM_VOID && t->data.primitive != PRIM_CHAR;
+}
+
+// Registers a struct or enum name so other declarations can refer to it before its body is checked.
+void type_checker_declare(ASTNode *node) {
+    if (!node || !current_table) return;
+    if (node->type == AST_STRUCT_DECL) {
+        symbol_table_insert(current_table, node->data.struct_decl.name, type_struct(node->data.struct_decl.name));
+    } else if (node->type == AST_ENUM_DECL) {
+        symbol_table_insert(current_table, node->data.enum_decl.name, type_enum(node->data.enum_decl.name));
+    }
+}
 
 static Type *check_node(ASTNode *node) {
     if (!node) return type_primitive(PRIM_VOID);
@@ -46,10 +194,13 @@ static Type *check_node(ASTNode *node) {
     Type *result = type_primitive(PRIM_VOID);
     switch (node->type) {
         case AST_LITERAL:
-            result = type_primitive(PRIM_I32);
+            result = literal_type(node);
             break;
         case AST_BOOL_LITERAL:
             result = type_primitive(PRIM_BOOL);
+            break;
+        case AST_CHAR_LITERAL:
+            result = type_primitive(PRIM_CHAR);
             break;
         case AST_STRING_LITERAL:
             result = type_primitive(PRIM_STR);
@@ -106,11 +257,10 @@ static Type *check_node(ASTNode *node) {
                 Symbol *os = symbol_table_lookup(current_table, "Option");
                 if (os && os->type && os->type->kind == TYPE_ENUM) s = os;
             }
-            if (!s) {
-                result = type_new(TYPE_UNKNOWN);
-            } else {
-                result = s->type;
+            if (!s || !s->type) {
+                tc_fail(node->line, "unresolved identifier '%s'", node->data.ident.name);
             }
+            result = s->type;
             node->resolved_type = result;
             break;
         }
@@ -124,9 +274,9 @@ static Type *check_node(ASTNode *node) {
                 else if (strcmp(tname, "u32") == 0) t = type_primitive(PRIM_U32);
                 else if (strcmp(tname, "u64") == 0) t = type_primitive(PRIM_U64);
                 else if (strcmp(tname, "usize") == 0) t = type_primitive(PRIM_USIZE);
-                else if (strcmp(tname, "char") == 0) t = type_primitive(PRIM_I8);
+                else if (strcmp(tname, "char") == 0) t = type_primitive(PRIM_CHAR);
                 else if (strcmp(tname, "bool") == 0) t = type_primitive(PRIM_BOOL);
-                else t = parse_type_string(tname);
+                else t = parse_type_string(tname, node->line);
             }
             if (node->data.var_decl.init) {
                 Type *init_t = check_node(node->data.var_decl.init);
@@ -137,7 +287,7 @@ static Type *check_node(ASTNode *node) {
                     if (init_t) t = init_t;
                 }
 
-                // If t is Result<i32, &str> and init_t is Result_int_Refchar, use the specialized type
+                // If t is Result<i32, &str> and init_t is Result_int_Refstr, use the specialized type
                 if (t && init_t && (t->kind == TYPE_ENUM || t->kind == TYPE_STRUCT) && init_t->kind == TYPE_STRUCT) {
                     const char *target_name = (t->kind == TYPE_ENUM) ? t->data.enum_type.name : t->data.struct_type.name;
                     if (target_name && strstr(init_t->data.struct_type.name, target_name)) {
@@ -145,7 +295,9 @@ static Type *check_node(ASTNode *node) {
                     }
                 }
             }
-            if (!t) t = type_primitive(PRIM_I32); // Default
+            if (!t || t->kind == TYPE_UNKNOWN) {
+                tc_fail(node->line, "cannot determine the type of variable '%s'", node->data.var_decl.name);
+            }
             symbol_table_insert(current_table, node->data.var_decl.name, t);
             result = t;
             node->resolved_type = t;
@@ -160,25 +312,26 @@ static Type *check_node(ASTNode *node) {
             Symbol *struct_sym = symbol_table_lookup(current_table, struct_name);
             SymbolTable *impl_scope;
             
-            if (struct_sym) {
-                if (!struct_sym->scope) {
-                    struct_sym->scope = symbol_table_new(current_table, struct_name);
-                }
-                impl_scope = struct_sym->scope;
-            } else {
-                impl_scope = symbol_table_new(current_table, struct_name);
-                symbol_table_insert(current_table, struct_name, type_struct(struct_name));
-                struct_sym = symbol_table_lookup(current_table, struct_name);
-                if (struct_sym) struct_sym->scope = impl_scope;
+            if (!struct_sym || !struct_sym->type) {
+                tc_fail(node->line, "impl for unknown type '%s'", struct_name);
             }
-            
+            if (!struct_sym->scope) {
+                struct_sym->scope = symbol_table_new(current_table, struct_name);
+            }
+            impl_scope = struct_sym->scope;
+
             SymbolTable *old_table = current_table;
+            Type *old_self_type = tc_self_type;
+            int old_generic_top = tc_push_generics(node->data.impl_block.generic_params, node->data.impl_block.generic_param_count);
+            tc_self_type = struct_sym->type;
             current_table = impl_scope;
             for (int i = 0; i < node->data.impl_block.method_count; i++) {
                 ASTNode *method = node->data.impl_block.methods[i];
                 if (method->type == AST_FUNC) {
                     // Pre-register method in impl scope
-                    Type *ret_t = parse_type_string(method->data.func.return_type);
+                    int method_generic_top = tc_push_generics(method->data.func.generic_params, method->data.func.generic_param_count);
+                    Type *ret_t = parse_return_type(method->data.func.return_type, method->line);
+                    tc_generic_top = method_generic_top;
                     Type *func_t = type_function(ret_t, NULL, 0);
                     symbol_table_insert(impl_scope, method->data.func.name, func_t);
                     method->resolved_type = func_t;
@@ -192,44 +345,43 @@ static Type *check_node(ASTNode *node) {
                     method->scope = method_scope;
                     SymbolTable *prev_table = current_table;
                     current_table = method_scope;
+                    int method_generic_top = tc_push_generics(method->data.func.generic_params, method->data.func.generic_param_count);
                     
                     for (int j = 0; j < method->data.func.param_count; j++) {
                         ASTNode *param = method->data.func.params[j];
                         if (param->type == AST_PARAM) {
-                            Type *pt = NULL;
-                            if (strcmp(param->data.param.name, "self") == 0) {
-                                pt = type_reference(type_struct(struct_name), 0);
-                            } else if (strcmp(param->data.param.name, "&self") == 0) {
-                                pt = type_reference(type_struct(struct_name), 0);
-                            } else {
-                                pt = parse_type_string(param->data.param.type_name);
-                            }
+                            Type *pt = parse_type_string(param->data.param.type_name, method->line);
                             symbol_table_insert(current_table, param->data.param.name, pt);
                             param->resolved_type = pt;
                         }
                     }
                     
                     check_node(method->data.func.body);
+                    tc_generic_top = method_generic_top;
                     current_table = prev_table;
                 }
             }
             current_table = old_table;
+            tc_self_type = old_self_type;
+            tc_generic_top = old_generic_top;
             result = type_primitive(PRIM_VOID);
             break;
         }
         case AST_FUNC: {
-            Type *ret_t = parse_type_string(node->data.func.return_type);
-            Type **params = malloc(sizeof(Type*) * node->data.func.param_count);
+            Type *old_self_type = tc_self_type;
+            int old_generic_top = tc_push_generics(node->data.func.generic_params, node->data.func.generic_param_count);
             const char *self_owner = (current_table && !current_table->is_block) ? current_table->name : NULL;
+            if (self_owner) {
+                Symbol *owner_sym = symbol_table_lookup(current_table, self_owner);
+                if (owner_sym && owner_sym->type && (owner_sym->type->kind == TYPE_STRUCT || owner_sym->type->kind == TYPE_ENUM)) {
+                    tc_self_type = owner_sym->type;
+                }
+            }
+            Type *ret_t = parse_return_type(node->data.func.return_type, node->line);
+            Type **params = malloc(sizeof(Type*) * node->data.func.param_count);
             for (int i = 0; i < node->data.func.param_count; i++) {
                 const char *ptn = node->data.func.params[i]->data.param.type_name;
-                if (self_owner && ptn && strcmp(ptn, "Self") == 0) {
-                    params[i] = type_struct(self_owner);
-                } else if (self_owner && ptn && (strcmp(ptn, "&Self") == 0 || strcmp(ptn, "&mut Self") == 0)) {
-                    params[i] = type_reference(type_struct(self_owner), ptn[1] == 'm');
-                } else {
-                    params[i] = parse_type_string(ptn);
-                }
+                params[i] = parse_type_string(ptn, node->line);
                 node->data.func.params[i]->resolved_type = params[i];
             }
             Type *func_t = type_function(ret_t, params, node->data.func.param_count);
@@ -244,6 +396,8 @@ static Type *check_node(ASTNode *node) {
             }
             check_node(node->data.func.body);
             current_table = old_table;
+            tc_self_type = old_self_type;
+            tc_generic_top = old_generic_top;
             result = func_t;
             break;
         }
@@ -266,11 +420,21 @@ static Type *check_node(ASTNode *node) {
             Type *then_t = check_node(node->data.if_stmt.then_branch);
             if (node->data.if_stmt.else_branch) {
                 Type *else_t = check_node(node->data.if_stmt.else_branch);
+                // An unsuffixed literal ending one branch takes the numeric type of the other branch.
+                ASTNode *then_lit = tail_literal(node->data.if_stmt.then_branch);
+                ASTNode *else_lit = tail_literal(node->data.if_stmt.else_branch);
+                if (then_lit && !else_lit && is_numeric_type(else_t) && is_numeric_type(then_t)) {
+                    then_lit->resolved_type = else_t;
+                    then_t = else_t;
+                } else if (else_lit && !then_lit && is_numeric_type(then_t) && is_numeric_type(else_t)) {
+                    else_lit->resolved_type = then_t;
+                    else_t = then_t;
+                }
                 if (then_t && else_t && then_t->kind != TYPE_UNKNOWN && else_t->kind != TYPE_UNKNOWN &&
                     !(then_t->kind == TYPE_PRIMITIVE && then_t->data.primitive == PRIM_VOID) &&
                     !(else_t->kind == TYPE_PRIMITIVE && else_t->data.primitive == PRIM_VOID) &&
                     !type_equals(then_t, else_t)) {
-                    fprintf(stderr, "Type error: if/else branches have incompatible types %s and %s\n", 
+                    tc_fail(node->line, "if/else branches have incompatible types %s and %s",
                             type_to_string(then_t), type_to_string(else_t));
                 }
                 result = then_t;
@@ -286,10 +450,19 @@ static Type *check_node(ASTNode *node) {
             break;
         }
         case AST_FOR_STMT: {
-            // For now, assume it's valid if iterable is checked
-            check_node(node->data.for_loop.iterable);
-            // Ideally add var_name to a new scope
+            ASTNode *iterable = node->data.for_loop.iterable;
+            Type *iter_t = check_node(iterable);
+            if (!iterable || iterable->type != AST_BINOP || !iterable->data.binop.op ||
+                (strcmp(iterable->data.binop.op, "..") != 0 && strcmp(iterable->data.binop.op, "..=") != 0)) {
+                tc_fail(node->line, "cannot determine the element type of the iterable in 'for %s' (only ranges are supported)",
+                        node->data.for_loop.var_name ? node->data.for_loop.var_name : "_");
+            }
+            SymbolTable *old_table = current_table;
+            current_table = symbol_table_new(old_table, "block");
+            current_table->is_block = 1;
+            if (node->data.for_loop.var_name) symbol_table_insert(current_table, node->data.for_loop.var_name, iter_t);
             check_node(node->data.for_loop.body);
+            current_table = old_table;
             result = type_primitive(PRIM_VOID);
             break;
         }
@@ -307,9 +480,27 @@ static Type *check_node(ASTNode *node) {
             break;
         }
         case AST_BINOP: {
-            check_node(node->data.binop.left);
-            check_node(node->data.binop.right);
-            result = type_primitive(PRIM_VOID);
+            Type *left_t = check_node(node->data.binop.left);
+            Type *right_t = check_node(node->data.binop.right);
+            const char *op = node->data.binop.op;
+            if (!op) tc_fail(node->line, "binary expression has no operator");
+            if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
+                strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0 ||
+                strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+                result = type_primitive(PRIM_BOOL);
+            } else if (strcmp(op, "=") == 0 || strcmp(op, "+=") == 0 || strcmp(op, "-=") == 0 ||
+                       strcmp(op, "*=") == 0 || strcmp(op, "/=") == 0 || strcmp(op, "%=") == 0) {
+                result = type_primitive(PRIM_VOID);
+            } else if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 || strcmp(op, "*") == 0 ||
+                       strcmp(op, "/") == 0 || strcmp(op, "%") == 0 || strcmp(op, "&") == 0 ||
+                       strcmp(op, "|") == 0 || strcmp(op, "^") == 0 || strcmp(op, "<<") == 0 ||
+                       strcmp(op, ">>") == 0 || strcmp(op, "..") == 0 || strcmp(op, "..=") == 0) {
+                // An unsuffixed literal takes its type from the other operand.
+                if (node->data.binop.left->type == AST_LITERAL && node->data.binop.right->type != AST_LITERAL) result = right_t;
+                else result = left_t;
+            } else {
+                tc_fail(node->line, "cannot determine the result type of operator '%s'", op);
+            }
             break;
         }
         case AST_CALL: {
@@ -348,8 +539,7 @@ static Type *check_node(ASTNode *node) {
             } else if (!s && variant_enum) {
                 result = variant_enum;
             } else if (!s || !s->type || s->type->kind != TYPE_FUNCTION) {
-                // Heuristic for built-in or unknown functions
-                result = type_primitive(PRIM_I32);
+                tc_fail(node->line, "call to unresolved function '%s'", node->data.call.name);
             } else {
                 result = s->type->data.function.return_type;
                 // If it's a static method call Point::new or Point_new, the result should be Point
@@ -395,6 +585,7 @@ static Type *check_node(ASTNode *node) {
             Type *base_t = recv_t;
             if (base_t && base_t->kind == TYPE_REFERENCE) base_t = base_t->data.reference.inner;
             else if (base_t && base_t->kind == TYPE_POINTER) base_t = base_t->data.pointer.inner;
+            result = NULL;
             if (base_t && base_t->kind == TYPE_STRUCT) {
                 Symbol *s = symbol_table_lookup(current_table, base_t->data.struct_type.name);
                 if (!s) {
@@ -406,6 +597,10 @@ static Type *check_node(ASTNode *node) {
                     Symbol *f = symbol_table_lookup(s->scope, node->data.field_access.field_name);
                     if (f && f->type) result = f->type;
                 }
+            }
+            if (!result) {
+                tc_fail(node->line, "cannot determine the type of field '%s' on type %s",
+                        node->data.field_access.field_name, base_t ? type_to_string(base_t) : "<unknown>");
             }
             node->resolved_type = result;
             break;
@@ -421,7 +616,7 @@ static Type *check_node(ASTNode *node) {
             if (receiver_t->kind == TYPE_REFERENCE) inner_t = receiver_t->data.reference.inner;
             else if (receiver_t->kind == TYPE_POINTER) inner_t = receiver_t->data.pointer.inner;
             
-            result = type_primitive(PRIM_I32); // Default
+            result = NULL;
             if (inner_t && (inner_t->kind == TYPE_STRUCT || inner_t->kind == TYPE_ENUM)) {
                 const char *owner_name = inner_t->kind == TYPE_STRUCT ? inner_t->data.struct_type.name : inner_t->data.enum_type.name;
                 Symbol *s = symbol_table_lookup(current_table, owner_name);
@@ -432,11 +627,23 @@ static Type *check_node(ASTNode *node) {
                     s = symbol_table_lookup(t, owner_name);
                 }
                 if (s && s->scope) {
-                    Symbol *m = symbol_table_lookup(s->scope, node->data.method_call.method_name);
-                    if (m && m->type->kind == TYPE_FUNCTION) {
+                    const char *mname = node->data.method_call.method_name;
+                    Symbol *m = symbol_table_lookup(s->scope, mname);
+                    if (!m) {
+                        // Monomorphization prefixes the call with the receiver type; impl methods are registered by their plain name.
+                        size_t olen = strlen(owner_name);
+                        if (strncmp(mname, owner_name, olen) == 0 && mname[olen] == '_') {
+                            m = symbol_table_lookup(s->scope, mname + olen + 1);
+                        }
+                    }
+                    if (m && m->type && m->type->kind == TYPE_FUNCTION) {
                         result = m->type->data.function.return_type;
                     }
                 }
+            }
+            if (!result) {
+                tc_fail(node->line, "cannot resolve method '%s' on type %s",
+                        node->data.method_call.method_name, type_to_string(receiver_t));
             }
             node->resolved_type = result;
             break;
@@ -446,7 +653,7 @@ static Type *check_node(ASTNode *node) {
             if (node->data.match_arm.guard_expr) {
                 Type *guard_t = check_node(node->data.match_arm.guard_expr);
                 if (!type_equals(guard_t, type_primitive(PRIM_BOOL))) {
-                    fprintf(stderr, "Type error: Guard expression must be a boolean (got %s)\n",
+                    tc_fail(node->line, "guard expression must be a boolean (got %s)",
                             type_to_string(guard_t));
                 }
             }
@@ -456,7 +663,7 @@ static Type *check_node(ASTNode *node) {
                 Type *start_t = check_node(node->data.match_arm.range_start);
                 Type *end_t = check_node(node->data.match_arm.range_end);
                 if (!type_equals(start_t, end_t)) {
-                    fprintf(stderr, "Type error: Range bounds must have compatible types (%s vs %s)\n",
+                    tc_fail(node->line, "range bounds must have compatible types (%s vs %s)",
                             type_to_string(start_t), type_to_string(end_t));
                 }
             }
@@ -467,7 +674,7 @@ static Type *check_node(ASTNode *node) {
                 for (int i = 1; i < node->data.match_arm.or_pattern_count; i++) {
                     Type *t = check_node(node->data.match_arm.or_patterns[i]);
                     if (!type_equals(first_t, t)) {
-                        fprintf(stderr, "Type error: Or-patterns must have compatible types (%s vs %s)\n",
+                        tc_fail(node->line, "or-patterns must have compatible types (%s vs %s)",
                                 type_to_string(first_t), type_to_string(t));
                     }
                 }
@@ -486,12 +693,14 @@ static Type *check_node(ASTNode *node) {
             SymbolTable *struct_scope = symbol_table_new(current_table, node->data.struct_decl.name);
             Symbol *s = symbol_table_lookup(current_table, node->data.struct_decl.name);
             if (s) s->scope = struct_scope;
+            int old_generic_top = tc_push_generics(node->data.struct_decl.generic_params, node->data.struct_decl.generic_param_count);
             for (int i = 0; i < node->data.struct_decl.field_count; i++) {
                 ASTNode *field = node->data.struct_decl.fields[i];
                 if (field && field->type == AST_PARAM && field->data.param.name) {
-                    symbol_table_insert(struct_scope, field->data.param.name, parse_type_string(field->data.param.type_name));
+                    symbol_table_insert(struct_scope, field->data.param.name, parse_type_string(field->data.param.type_name, node->line));
                 }
             }
+            tc_generic_top = old_generic_top;
 
             result = type_primitive(PRIM_VOID);
             break;
@@ -512,7 +721,10 @@ static Type *check_node(ASTNode *node) {
                 s = symbol_table_lookup(current_table, alt_name);
                 free(alt_name);
             }
-            Type *t = s ? s->type : type_struct(sname);
+            if (!s || !s->type) {
+                tc_fail(node->line, "struct literal of unknown type '%s'", sname ? sname : "<unnamed>");
+            }
+            Type *t = s->type;
             for (int i = 0; i < node->data.struct_init.field_count; i++) {
                 check_node(node->data.struct_init.fields[i]);
             }
@@ -579,7 +791,7 @@ static Type *check_node(ASTNode *node) {
                  Type *inner = check_node(node->data.unop.expr);
                  if (inner->kind == TYPE_POINTER) result = inner->data.pointer.inner;
                  else if (inner->kind == TYPE_REFERENCE) result = inner->data.reference.inner;
-                 else result = type_new(TYPE_UNKNOWN);
+                 else tc_fail(node->line, "cannot dereference a value of type %s", type_to_string(inner));
             } else {
                 result = check_node(node->data.unop.expr);
             }
@@ -617,17 +829,24 @@ static Type *check_node(ASTNode *node) {
             break;
         }
         case AST_TYPE_ALIAS: {
-            Type *t = parse_type_string(node->data.type_alias.type_name);
+            Type *t = parse_type_string(node->data.type_alias.type_name, node->line);
             symbol_table_insert(current_table, node->data.type_alias.name, t);
             result = type_primitive(PRIM_VOID);
             break;
         }
         case AST_CONST: {
-            Type *t = parse_type_string(node->data.const_decl.type_name);
+            Type *t = parse_type_string(node->data.const_decl.type_name, node->line);
             if (node->data.const_decl.value) {
-                Type *val_t = check_node(node->data.const_decl.value);
-                if (!type_equals(t, val_t) && t->kind != TYPE_UNKNOWN && val_t->kind != TYPE_UNKNOWN) {
-                    fprintf(stderr, "Type error: type mismatch in const '%s'. Expected %s, found %s\n", 
+                ASTNode *value = node->data.const_decl.value;
+                Type *val_t = check_node(value);
+                int numeric_target = t->kind == TYPE_PRIMITIVE && t->data.primitive != PRIM_BOOL &&
+                                     t->data.primitive != PRIM_STR && t->data.primitive != PRIM_VOID &&
+                                     t->data.primitive != PRIM_CHAR;
+                // An unsuffixed numeric literal takes the declared type of the const.
+                if (value->type == AST_LITERAL && numeric_target) {
+                    value->resolved_type = t;
+                } else if (!type_assignable(t, val_t)) {
+                    tc_fail(node->line, "type mismatch in const '%s'. Expected %s, found %s",
                             node->data.const_decl.name, type_to_string(t), type_to_string(val_t));
                 }
             }
@@ -638,24 +857,23 @@ static Type *check_node(ASTNode *node) {
         case AST_TRAIT_IMPL: {
             // Find the struct in the symbol table
             Symbol *s = symbol_table_lookup(current_table, node->data.trait_impl.struct_name);
-            if (s) {
-                if (!s->scope) {
-                    s->scope = symbol_table_new(current_table, node->data.trait_impl.struct_name);
-                }
-                SymbolTable *old_table = current_table;
-                current_table = s->scope;
-                
-                // Register associated items in the struct's scope
-                for (int i = 0; i < node->data.trait_impl.method_count; i++) {
-                    check_node(node->data.trait_impl.methods[i]);
-                }
-                current_table = old_table;
-            } else {
-                // If struct not found, just check the methods in current scope
-                for (int i = 0; i < node->data.trait_impl.method_count; i++) {
-                    check_node(node->data.trait_impl.methods[i]);
-                }
+            if (!s || !s->type) {
+                tc_fail(node->line, "trait impl for unknown type '%s'", node->data.trait_impl.struct_name);
             }
+            if (!s->scope) {
+                s->scope = symbol_table_new(current_table, node->data.trait_impl.struct_name);
+            }
+            SymbolTable *old_table = current_table;
+            Type *old_self_type = tc_self_type;
+            tc_self_type = s->type;
+            current_table = s->scope;
+
+            // Register associated items in the struct's scope
+            for (int i = 0; i < node->data.trait_impl.method_count; i++) {
+                check_node(node->data.trait_impl.methods[i]);
+            }
+            current_table = old_table;
+            tc_self_type = old_self_type;
             result = type_primitive(PRIM_VOID);
             break;
         }
@@ -681,6 +899,45 @@ static Type *check_node(ASTNode *node) {
         case AST_MACRO_CALL:
             for (int i = 0; i < node->data.macro_call.arg_count; i++) check_node(node->data.macro_call.args[i]);
             break;
+        case AST_ARRAY_LITERAL: {
+            if (node->data.array_literal.count == 0) {
+                tc_fail(node->line, "cannot determine the element type of an empty array literal");
+            }
+            Type *elem_t = check_node(node->data.array_literal.elements[0]);
+            for (int i = 1; i < node->data.array_literal.count; i++) {
+                Type *t = check_node(node->data.array_literal.elements[i]);
+                if (!type_equals(elem_t, t)) {
+                    tc_fail(node->line, "array elements have incompatible types %s and %s", type_to_string(elem_t), type_to_string(t));
+                }
+            }
+            result = type_array(elem_t, node->data.array_literal.count);
+            break;
+        }
+        case AST_INDEX: {
+            ASTNode *base = node->data.index.base;
+            ASTNode *idx = node->data.index.index;
+            Type *base_t = check_node(base);
+            Type *idx_t = check_node(idx);
+            Type *inner = base_t;
+            while (inner->kind == TYPE_REFERENCE) inner = inner->data.reference.inner;
+            if (inner->kind == TYPE_STRUCT) {
+                // Indexing a user or std collection type calls its 'index' method.
+                node->type = AST_METHOD_CALL;
+                node->data.method_call.receiver = base;
+                node->data.method_call.method_name = strdup("index");
+                node->data.method_call.args = malloc(sizeof(ASTNode*));
+                node->data.method_call.args[0] = idx;
+                node->data.method_call.arg_count = 1;
+                return check_node(node);
+            }
+            if (idx->type != AST_LITERAL && !(idx_t->kind == TYPE_PRIMITIVE && idx_t->data.primitive == PRIM_USIZE)) {
+                tc_fail(node->line, "index must be of type usize, found %s", type_to_string(idx_t));
+            }
+            if (inner->kind == TYPE_ARRAY) result = inner->data.array.inner;
+            else if (inner->kind == TYPE_SLICE) result = inner->data.slice.inner;
+            else tc_fail(node->line, "cannot index into a value of type %s", type_to_string(base_t));
+            break;
+        }
         default:
             result = type_primitive(PRIM_VOID);
             break;

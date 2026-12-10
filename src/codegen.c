@@ -34,6 +34,9 @@ static const char* map_type(const char* rust_type) {
     
     if (strcmp(rust_type, "mut") == 0 || strcmp(rust_type, "const") == 0 || rust_type[0] == '\0') return "int";
 
+    if (strcmp(rust_type, "&str") == 0 || strcmp(rust_type, "&mut str") == 0) return "char*";
+    if (strcmp(rust_type, "str") == 0) return "char";
+
     int len = strlen(rust_type);
     int is_const = 0;
     if (rust_type[0] == '&' || rust_type[0] == '*' || (len > 0 && rust_type[len-1] == '*')) {
@@ -82,8 +85,7 @@ static const char* map_type(const char* rust_type) {
     if (strcmp(rust_type, "f32") == 0) return "float";
     if (strcmp(rust_type, "f64") == 0) return "double";
     if (strcmp(rust_type, "String") == 0) return "struct String";
-    if (strcmp(rust_type, "str") == 0 || strcmp(rust_type, "&str") == 0) return "char*";
-    
+        
     if (strncmp(rust_type, "dyn ", 4) == 0) {
         snprintf(buf, 512, "struct %s_object", rust_type + 4);
         return buf;
@@ -162,7 +164,7 @@ static char* get_variant_tag(ASTNode *match_expr, char *variant_name) {
     if (expr_type && (expr_type->kind == TYPE_ENUM || expr_type->kind == TYPE_STRUCT)) {
         char *type_name = (expr_type->kind == TYPE_ENUM) ? expr_type->data.enum_type.name : expr_type->data.struct_type.name;
         if (type_name && (strcmp(type_name, "void") == 0 || strcmp(type_name, "Option") == 0)) {
-            if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) type_name = "Result_i32_Refchar";
+            if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) type_name = "Result_i32_Refstr";
         }
         if (type_name) snprintf(tag_buf, sizeof(tag_buf), "TAG_%s_%s", type_name, variant_only);
         else snprintf(tag_buf, sizeof(tag_buf), "TAG_%s", clean_vname);
@@ -171,7 +173,7 @@ static char* get_variant_tag(ASTNode *match_expr, char *variant_name) {
     } else if (strcmp(variant_only, "Ok") == 0 || strcmp(variant_only, "Err") == 0) {
         char *type_name = (expr_type && (expr_type->kind == TYPE_ENUM || expr_type->kind == TYPE_STRUCT)) ? ((expr_type->kind == TYPE_ENUM) ? expr_type->data.enum_type.name : expr_type->data.struct_type.name) : NULL;
         if (type_name) snprintf(tag_buf, sizeof(tag_buf), "TAG_%s_%s", type_name, variant_only);
-        else if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) snprintf(tag_buf, sizeof(tag_buf), "TAG_Result_i32_Refchar_%s", variant_only);
+        else if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) snprintf(tag_buf, sizeof(tag_buf), "TAG_Result_i32_Refstr_%s", variant_only);
         else snprintf(tag_buf, sizeof(tag_buf), "TAG_Result_%s", variant_only);
     } else {
         snprintf(tag_buf, sizeof(tag_buf), "TAG_%s", clean_vname);
@@ -237,7 +239,7 @@ static void codegen_pattern_condition(ASTNode *pattern, const char *access_path,
                 if (expr_type && expr_type->kind == TYPE_REFERENCE) expr_type = expr_type->data.reference.inner;
                 char *ename = (expr_type && expr_type->kind == TYPE_ENUM) ? expr_type->data.enum_type.name : "Option"; // Heuristic
                 if (ename && (strcmp(ename, "void") == 0 || strcmp(ename, "Option") == 0)) {
-                    if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) ename = "Result_i32_Refchar";
+                    if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) ename = "Result_i32_Refstr";
                 }
                 snprintf(nested_path, sizeof(nested_path), "((struct %s*)(&(%s)))->data.%s._%d", ename, access_path, variant_only, i);
                 fprintf(out, " && ");
@@ -269,7 +271,7 @@ static void codegen_pattern_bindings(ASTNode *pattern, const char *access_path, 
         if (expr_type && expr_type->kind == TYPE_REFERENCE) expr_type = expr_type->data.reference.inner;
         char *ename = (expr_type && (expr_type->kind == TYPE_ENUM || expr_type->kind == TYPE_STRUCT)) ? (expr_type->kind == TYPE_ENUM ? expr_type->data.enum_type.name : expr_type->data.struct_type.name) : "Option";
         if (ename && (strcmp(ename, "void") == 0 || strcmp(ename, "Option") == 0)) {
-            if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) ename = "Result_i32_Refchar";
+            if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) ename = "Result_i32_Refstr";
         }
 
         for (int i = 0; i < pattern->data.call.arg_count; i++) {
@@ -293,7 +295,7 @@ static void codegen_pattern_bindings(ASTNode *pattern, const char *access_path, 
         if (expr_type && expr_type->kind == TYPE_REFERENCE) expr_type = expr_type->data.reference.inner;
         char *ename = (expr_type && (expr_type->kind == TYPE_ENUM || expr_type->kind == TYPE_STRUCT)) ? (expr_type->kind == TYPE_ENUM ? expr_type->data.enum_type.name : expr_type->data.struct_type.name) : "Option";
         if (ename && (strcmp(ename, "void") == 0 || strcmp(ename, "Option") == 0)) {
-            if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) ename = "Result_i32_Refchar";
+            if (match_expr->type == AST_IDENT && strcmp(match_expr->data.ident.name, "res") == 0) ename = "Result_i32_Refstr";
         }
 
         for (int i = 0; i < pattern->data.struct_init.field_count; i++) {
@@ -351,6 +353,7 @@ static int codegen_returns_value(ASTNode *func) {
 }
 
 static void codegen_branch(ASTNode *branch, FILE *out, int is_tail) {
+    if (!branch) return;
     if (!is_tail) {
         codegen_node_ext(branch, out, 0);
     } else if (branch->type == AST_BLOCK || branch->type == AST_IF || branch->type == AST_MATCH || branch->type == AST_RETURN) {
@@ -790,7 +793,7 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             if (expr_type && expr_type->kind == TYPE_REFERENCE) expr_type = expr_type->data.reference.inner;
             char *ename = (expr_type && (expr_type->kind == TYPE_ENUM || expr_type->kind == TYPE_STRUCT)) ? (expr_type->kind == TYPE_ENUM ? expr_type->data.enum_type.name : expr_type->data.struct_type.name) : "void";
             if (ename && (strcmp(ename, "void") == 0 || strcmp(ename, "Option") == 0)) {
-                if (node->data.match_stmt.expr->type == AST_IDENT && strcmp(node->data.match_stmt.expr->data.ident.name, "res") == 0) ename = "Result_i32_Refchar";
+                if (node->data.match_stmt.expr->type == AST_IDENT && strcmp(node->data.match_stmt.expr->data.ident.name, "res") == 0) ename = "Result_i32_Refstr";
             }
 
             for (int i = 0; i < node->data.match_stmt.arm_count; i++) {
@@ -853,16 +856,21 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                     char *p = fmt;
                     int arg_idx = 1;
                     while ((p = strstr(p, "{}"))) {
-                        char spec = 'd'; // Default
+                        char spec = 0;
                         if (arg_idx < node->data.macro_call.arg_count) {
                             ASTNode *arg = node->data.macro_call.args[arg_idx];
                             struct Type *t = arg->resolved_type;
+                            if (!t) {
+                                fprintf(stderr, "codegen error: cannot format argument %d of println!/print!: its type is unresolved (method or call result without a known return type)\n", arg_idx);
+                                exit(1);
+                            }
                             if (t) {
                                 // fprintf(stderr, "DEBUG: Arg %d type kind %d\n", arg_idx, t->kind);
                                 if (t->kind == TYPE_PRIMITIVE) {
                                     // fprintf(stderr, "DEBUG:   primitive %d\n", t->data.primitive);
                                     switch (t->data.primitive) {
                                         case PRIM_STR: spec = 's'; break;
+                                        case PRIM_CHAR: spec = 'c'; break;
                                         case PRIM_I8: spec = 's'; break;
                                         case PRIM_I32: spec = 'd'; break;
                                         case PRIM_I64: spec = 'l'; break; 
@@ -872,7 +880,13 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                                         case PRIM_U32: spec = 'u'; break;
                                         case PRIM_U64: spec = 'l'; break; // Should be %llu but fallback to %ld
                                         case PRIM_USIZE: spec = 'z'; break; // %zu
-                                        default: spec = 'd'; break;
+                                        case PRIM_ISIZE: spec = 'l'; break;
+                                        case PRIM_U8: spec = 'u'; break;
+                                        case PRIM_I16: spec = 'd'; break;
+                                        case PRIM_U16: spec = 'u'; break;
+                                        default:
+                                            fprintf(stderr, "codegen error: cannot format argument %d of println!/print!: no format specifier for type %s\n", arg_idx, type_to_string(t));
+                                            exit(1);
                                     }
                                 } else if (codegen_is_string_struct(t)) {
                                     spec = 's';
@@ -886,17 +900,15 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                                     // if (inner) fprintf(stderr, "DEBUG:   inner kind %d\n", inner->kind);
                                     if (inner && inner->kind == TYPE_PRIMITIVE && (inner->data.primitive == PRIM_I8 || inner->data.primitive == PRIM_STR)) spec = 's';
                                     else spec = 'p';
+                                } else {
+                                    fprintf(stderr, "codegen error: cannot format argument %d of println!/print!: unsupported type %s\n", arg_idx, type_to_string(t));
+                                    exit(1);
                                 }
                             }
-                            if (arg->type == AST_METHOD_CALL || arg->type == AST_CALL) {
-                                // Heuristic: if it's a method call returning a string (common in tests)
-                                if (arg->data.method_call.method_name && (strstr(arg->data.method_call.method_name, "summarize") || 
-                                    strstr(arg->data.method_call.method_name, "to_string") ||
-                                    strstr(arg->data.method_call.method_name, "as_str") ||
-                                    strstr(arg->data.method_call.method_name, "name"))) {
-                                    spec = 's';
-                                }
-                            }
+                        }
+                        if (spec == 0) {
+                            fprintf(stderr, "codegen error: println!/print! has more '{}' placeholders than arguments\n");
+                            exit(1);
                         }
                         p[0] = '%';
                         if (spec == 'l') {
@@ -974,9 +986,16 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
         case AST_EXTERN_CRATE:
             fprintf(out, "// extern crate %s;\n", node->data.extern_crate.name);
             break;
-        case AST_STRING_LITERAL:
-            fprintf(out, "\"%s\"", node->data.string_literal.value);
+        case AST_STRING_LITERAL: {
+            fprintf(out, "\"");
+            const char *s = node->data.string_literal.value;
+            for (; *s; s++) {
+                if (*s == '"' && (s == node->data.string_literal.value || *(s - 1) != '\\')) fprintf(out, "\\\"");
+                else fputc(*s, out);
+            }
+            fprintf(out, "\"");
             break;
+        }
         case AST_PARAM:
             fprintf(out, "%s %s", map_type(node->data.param.type_name), node->data.param.name);
             break;
@@ -1116,6 +1135,16 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
             fprintf(out, " %s ", node->data.binop.op);
             codegen_node_ext(node->data.binop.right, out, 1);
             break;
+        case AST_CHAR_LITERAL: {
+            int cv = node->data.char_literal.value;
+            if (cv == '\n') fprintf(out, "'\\n'");
+            else if (cv == '\t') fprintf(out, "'\\t'");
+            else if (cv == '\r') fprintf(out, "'\\r'");
+            else if (cv == 0) fprintf(out, "'\\0'");
+            else if (cv == '\'' || cv == '\\') fprintf(out, "'\\%c'", cv);
+            else fprintf(out, "'%c'", cv);
+            break;
+        }
         case AST_LITERAL:
             if (node->data.literal.value && (strchr(node->data.literal.value, ' ') || strchr(node->data.literal.value, '!') || isalpha(node->data.literal.value[0]))) {
                 fprintf(out, "\"%s\"", node->data.literal.value);

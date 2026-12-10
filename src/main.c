@@ -102,6 +102,11 @@ int main(int argc, char **argv) {
 
     process_file(source_path, target);
 
+    if (parser_error_count > 0) {
+        fprintf(stderr, "error: %d parse error(s) in %s; stopping before type checking\n", parser_error_count, source_path);
+        return 1;
+    }
+
     fflush(stderr);
     fprintf(stderr, "Total nodes collected: %d\n", all_node_count);
     fflush(stderr);
@@ -124,6 +129,8 @@ int main(int argc, char **argv) {
     for (int pass = 0; pass < 5; pass++) {
         for (int i = 0; i < all_node_count; i++) monomorphization_run(all_nodes[i]);
         type_checker_reset();
+        for (int i = 0; i < all_node_count; i++) type_checker_declare(all_nodes[i]);
+        for (int i = 0; i < monomorphization_specialization_count(); i++) type_checker_declare(monomorphization_specialization_at(i));
         for (int i = 0; i < all_node_count; i++) type_checker_run(all_nodes[i]);
     }
 
@@ -144,6 +151,8 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "Running type checker...\n");
     fflush(stderr);
+    for (int i = 0; i < all_node_count; i++) type_checker_declare(all_nodes[i]);
+    for (int i = 0; i < monomorphization_specialization_count(); i++) type_checker_declare(monomorphization_specialization_at(i));
     // Pre-register all top-level types and functions first
     for (int i = 0; i < all_node_count; i++) {
         ASTNode *node = all_nodes[i];

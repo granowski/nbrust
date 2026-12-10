@@ -578,7 +578,7 @@ static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int c
         case AST_CALL:
             if (new_node->data.call.name) {
             }
-            // Handle Result_Ok -> Result_i32_Refchar_Ok style
+            // Handle Result_Ok -> Result_i32_Refstr_Ok style
             if (new_node->data.call.name) {
                 char *call_name = new_node->data.call.name;
                 if (strstr(call_name, "::")) {
@@ -683,6 +683,25 @@ static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int c
         case AST_CAST:
             if (new_node->data.cast.type_name) { char *old = new_node->data.cast.type_name; new_node->data.cast.type_name = substitute_type(old, params, args, count); free(old); }
             new_node->data.cast.expr = specialize_node(node->data.cast.expr, params, args, count);
+            break;
+        case AST_ARRAY_LITERAL:
+            new_node->data.array_literal.count = node->data.array_literal.count;
+            new_node->data.array_literal.elements = malloc(sizeof(ASTNode*) * (node->data.array_literal.count > 0 ? node->data.array_literal.count : 1));
+            for (int i = 0; i < node->data.array_literal.count; i++) new_node->data.array_literal.elements[i] = specialize_node(node->data.array_literal.elements[i], params, args, count);
+            break;
+        case AST_INDEX:
+            new_node->data.index.base = specialize_node(node->data.index.base, params, args, count);
+            new_node->data.index.index = specialize_node(node->data.index.index, params, args, count);
+            break;
+        case AST_CLOSURE:
+            new_node->data.closure.param_count = node->data.closure.param_count;
+            new_node->data.closure.params = malloc(sizeof(ASTNode*) * (node->data.closure.param_count > 0 ? node->data.closure.param_count : 1));
+            new_node->data.closure.pattern_ref = malloc(sizeof(int) * (node->data.closure.param_count > 0 ? node->data.closure.param_count : 1));
+            for (int i = 0; i < node->data.closure.param_count; i++) {
+                new_node->data.closure.params[i] = specialize_node(node->data.closure.params[i], params, args, count);
+                new_node->data.closure.pattern_ref[i] = node->data.closure.pattern_ref[i];
+            }
+            new_node->data.closure.body = specialize_node(node->data.closure.body, params, args, count);
             break;
         default: break;
     }
@@ -1334,6 +1353,16 @@ done_call:;
         }
         case AST_FIELD_ACCESS:
             walk_and_specialize(node->data.field_access.receiver, params, args, count);
+            break;
+        case AST_ARRAY_LITERAL:
+            for (int i = 0; i < node->data.array_literal.count; i++) walk_and_specialize(node->data.array_literal.elements[i], params, args, count);
+            break;
+        case AST_INDEX:
+            walk_and_specialize(node->data.index.base, params, args, count);
+            walk_and_specialize(node->data.index.index, params, args, count);
+            break;
+        case AST_CLOSURE:
+            walk_and_specialize(node->data.closure.body, params, args, count);
             break;
         case AST_CAST:
             walk_and_specialize(node->data.cast.expr, params, args, count);

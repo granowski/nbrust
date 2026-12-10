@@ -12,6 +12,7 @@ typedef enum {
     AST_WHILE,
     AST_RETURN,
     AST_BOOL_LITERAL,
+    AST_CHAR_LITERAL,
     AST_PARAM,
     AST_CALL,
     AST_STRUCT_DECL,
@@ -41,7 +42,10 @@ typedef enum {
     AST_CONST,
     AST_TRAIT_IMPL,
     AST_CAST,
-    AST_PATTERN
+    AST_PATTERN,
+    AST_ARRAY_LITERAL,
+    AST_INDEX,
+    AST_CLOSURE
 } ASTNodeType;
 
 typedef struct ASTNode {
@@ -113,6 +117,9 @@ typedef struct ASTNode {
         struct {
             int value;
         } bool_literal;
+        struct {
+            int value;
+        } char_literal;
         struct {
             char *name;
             struct ASTNode **fields;
@@ -262,6 +269,20 @@ typedef struct ASTNode {
             struct ASTNode *expr;
             char *type_name;
         } cast;
+        struct {
+            struct ASTNode **elements;
+            int count;
+        } array_literal;
+        struct {
+            struct ASTNode *base;
+            struct ASTNode *index;
+        } index;
+        struct {
+            struct ASTNode **params; // AST_PARAM nodes; type_name is NULL when not annotated, and by_ref is recorded in pattern_ref
+            int param_count;
+            int *pattern_ref;        // 1 for a '|&x|' parameter, else 0
+            struct ASTNode *body;
+        } closure;
         struct {
             char *name;
             struct ASTNode *value;

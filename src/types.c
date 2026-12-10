@@ -47,6 +47,19 @@ Type *type_reference(Type *inner, int is_mut) {
     return t;
 }
 
+Type *type_array(Type *inner, int length) {
+    Type *t = type_new(TYPE_ARRAY);
+    t->data.array.inner = inner;
+    t->data.array.length = length;
+    return t;
+}
+
+Type *type_slice(Type *inner) {
+    Type *t = type_new(TYPE_SLICE);
+    t->data.slice.inner = inner;
+    return t;
+}
+
 Type *type_function(Type *ret, Type **params, int count) {
     Type *t = type_new(TYPE_FUNCTION);
     t->data.function.return_type = ret;
@@ -77,6 +90,8 @@ void type_free(Type *type) {
         case TYPE_TRAIT: free(type->data.trait_type.name); break;
         case TYPE_POINTER: type_free(type->data.pointer.inner); break;
         case TYPE_REFERENCE: type_free(type->data.reference.inner); break;
+        case TYPE_ARRAY: type_free(type->data.array.inner); break;
+        case TYPE_SLICE: type_free(type->data.slice.inner); break;
         case TYPE_FUNCTION:
             type_free(type->data.function.return_type);
             for (int i = 0; i < type->data.function.param_count; i++) {
@@ -104,6 +119,8 @@ int type_equals(Type *t1, Type *t2) {
         case TYPE_TRAIT: return strcmp(t1->data.trait_type.name, t2->data.trait_type.name) == 0;
         case TYPE_POINTER: return t1->data.pointer.is_mut == t2->data.pointer.is_mut && type_equals(t1->data.pointer.inner, t2->data.pointer.inner);
         case TYPE_REFERENCE: return t1->data.reference.is_mut == t2->data.reference.is_mut && type_equals(t1->data.reference.inner, t2->data.reference.inner);
+        case TYPE_ARRAY: return t1->data.array.length == t2->data.array.length && type_equals(t1->data.array.inner, t2->data.array.inner);
+        case TYPE_SLICE: return type_equals(t1->data.slice.inner, t2->data.slice.inner);
         case TYPE_FUNCTION:
             if (t1->data.function.param_count != t2->data.function.param_count) return 0;
             if (!type_equals(t1->data.function.return_type, t2->data.function.return_type)) return 0;
@@ -133,6 +150,7 @@ const char *type_to_string(Type *type) {
                 case PRIM_USIZE: return "usize";
                 case PRIM_ISIZE: return "isize";
                 case PRIM_I8: return "i8";
+                case PRIM_CHAR: return "char";
                 case PRIM_U8: return "u8";
                 case PRIM_I16: return "i16";
                 case PRIM_U16: return "u16";
@@ -151,6 +169,12 @@ const char *type_to_string(Type *type) {
             return buf;
         case TYPE_REFERENCE:
             snprintf(buf, sizeof(buf), "&%s%s", type->data.reference.is_mut ? "mut " : "", type_to_string(type->data.reference.inner));
+            return buf;
+        case TYPE_ARRAY:
+            snprintf(buf, sizeof(buf), "[%s; %d]", type_to_string(type->data.array.inner), type->data.array.length);
+            return buf;
+        case TYPE_SLICE:
+            snprintf(buf, sizeof(buf), "[%s]", type_to_string(type->data.slice.inner));
             return buf;
         case TYPE_FUNCTION:
             snprintf(buf, sizeof(buf), "fn(...) -> %s", type_to_string(type->data.function.return_type));
