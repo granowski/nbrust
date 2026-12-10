@@ -829,6 +829,7 @@ static char *parse_type(Parser *p) {
     } else if (p->current.type == TOKEN_AMP) {
         strcat(buf, "&");
         consume(p, TOKEN_AMP);
+        if (p->current.type == TOKEN_LIFETIME) consume(p, TOKEN_LIFETIME);
         if (p->current.type == TOKEN_MUT) {
             strcat(buf, "mut ");
             consume(p, TOKEN_MUT);
@@ -1418,6 +1419,11 @@ static ASTNode *parse_primary(Parser *p, int allow_struct_init) {
         ASTNode *node = ast_new(AST_LITERAL);
         node->data.literal.value = strdup(p->current.text);
         consume(p, TOKEN_INT);
+        return node;
+    } else if (p->current.type == TOKEN_CHAR) {
+        ASTNode *node = ast_new(AST_STRING_LITERAL);
+        node->data.string_literal.value = strdup(p->current.text);
+        consume(p, TOKEN_CHAR);
         return node;
     } else {
         // Fallthrough or error

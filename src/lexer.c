@@ -55,6 +55,25 @@ Token lexer_next_token(Lexer *l) {
         return make_token(TOKEN_EOF, "EOF", line, col);
     }
 
+    if (c == 'r' && l->source[l->pos + 1] == '#' && l->source[l->pos + 2] == '"') {
+        advance(l);
+        advance(l);
+        advance(l);
+        int start = l->pos;
+        while (peek(l) != '\0' && !(peek(l) == '"' && l->source[l->pos + 1] == '#')) {
+            advance(l);
+        }
+        int len = l->pos - start;
+        char *text = malloc(len + 1);
+        strncpy(text, l->source + start, len);
+        text[len] = '\0';
+        if (peek(l) == '"') advance(l);
+        if (peek(l) == '#') advance(l);
+        Token t = make_token(TOKEN_STRING, text, line, col);
+        free(text);
+        return t;
+    }
+
     if (c == '"') {
         advance(l); // Skip opening quote
         int start = l->pos;
@@ -77,6 +96,41 @@ Token lexer_next_token(Lexer *l) {
         // Actually, codegen expects raw content and wraps it in quotes.
         
         Token t = make_token(TOKEN_STRING, text, line, col);
+        free(text);
+        return t;
+    }
+
+    if (c == '\'') {
+        int start = l->pos;
+        int saved_col = l->col;
+        advance(l);
+        int body = l->pos;
+        if (peek(l) == '\\') {
+            advance(l);
+            if (peek(l) != '\0') advance(l);
+        } else if (peek(l) != '\0' && peek(l) != '\'') {
+            advance(l);
+        }
+        if (peek(l) == '\'') {
+            int len = l->pos - body;
+            char *text = malloc(len + 1);
+            strncpy(text, l->source + body, len);
+            text[len] = '\0';
+            advance(l);
+            Token t = make_token(TOKEN_CHAR, text, line, col);
+            free(text);
+            return t;
+        }
+        l->pos = body;
+        l->col = saved_col + 1;
+        while (isalnum(peek(l)) || peek(l) == '_') {
+            advance(l);
+        }
+        int len = l->pos - start;
+        char *text = malloc(len + 1);
+        strncpy(text, l->source + start, len);
+        text[len] = '\0';
+        Token t = make_token(TOKEN_LIFETIME, text, line, col);
         free(text);
         return t;
     }

@@ -81,6 +81,8 @@ typedef enum {
     TOKEN_AT,         // @
     TOKEN_BACKSLASH,   // \
     TOKEN_HASH,       // #
+    TOKEN_CHAR,       // 'c'
+    TOKEN_LIFETIME,   // 'a
     TOKEN_EOF,
     TOKEN_UNKNOWN
 } TokenType;
