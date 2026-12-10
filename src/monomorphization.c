@@ -181,7 +181,7 @@ static char *mangle_name(const char *base, char **args, int count) {
         
         // Normalize common types for consistent mangling
         const char *normalized = arg;
-        if (strcmp(arg, "V") == 0 || strcmp(arg, "T") == 0 || strcmp(arg, "int") == 0 || strcmp(arg, "i32") == 0) normalized = "i32";
+        if (strcmp(arg, "int") == 0 || strcmp(arg, "i32") == 0) normalized = "i32";
         else if (strcmp(arg, "unsigned int") == 0 || strcmp(arg, "u32") == 0) normalized = "u32";
         else if (strcmp(arg, "unsigned char") == 0 || strcmp(arg, "u8") == 0) normalized = "u8";
         else if (strcmp(arg, "signed char") == 0 || strcmp(arg, "i8") == 0 || strcmp(arg, "char") == 0) normalized = "i8";
@@ -409,6 +409,44 @@ static char *substitute_type(const char *type, char **params, char **args, int c
     return strdup(type);
 }
 
+// While the value of a struct-literal field is specialized, these name the declared field type (for example 'Vec' and 'Vec_i8'),
+// so a constructor call such as 'Vec::new()' takes its type arguments from the field instead of guessing.
+static const char *ctor_hint_base = NULL;
+static const char *ctor_hint_mangled = NULL;
+
+// Looks up the declared type of field 'field_name' of generic struct 'sgen' with the type parameters substituted.
+// Returns 1 and sets *out_base / *out_mangled (caller frees) when the type is a generic instance such as 'Vec<T>'.
+static int struct_field_ctor_hint(ASTNode *sgen, const char *field_name, char **params, char **args, int count, char **out_base, char **out_mangled) {
+    if (!sgen || sgen->type != AST_STRUCT_DECL || !field_name) return 0;
+    const char *decl_type = NULL;
+    for (int di = 0; di < sgen->data.struct_decl.field_count; di++) {
+        ASTNode *df = sgen->data.struct_decl.fields[di];
+        if (df && df->type == AST_PARAM && df->data.param.name && strcmp(df->data.param.name, field_name) == 0) decl_type = df->data.param.type_name;
+    }
+    const char *dlt = decl_type ? strchr(decl_type, '<') : NULL;
+    if (!dlt) return 0;
+    char *fbase = strndup(decl_type, (size_t)(dlt - decl_type));
+    char *fargs_text = strdup(dlt + 1);
+    char *fgt = strrchr(fargs_text, '>');
+    if (fgt) *fgt = '\0';
+    int fn = 1;
+    for (char *c = fargs_text; *c; c++) if (*c == ',') fn++;
+    char **fsub = malloc(sizeof(char *) * fn);
+    int fidx = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(fargs_text, ",", &save); tok && fidx < fn; tok = strtok_r(NULL, ",", &save)) {
+        while (*tok == ' ') tok++;
+        fsub[fidx++] = substitute_type(tok, params, args, count);
+    }
+    char *fmangled = mangle_name(fbase, fsub, fidx);
+    ensure_nested_specialization(fbase, fsub, fidx, fmangled);
+    for (int k = 0; k < fidx; k++) free(fsub[k]);
+    free(fsub); free(fargs_text);
+    *out_base = fbase;
+    *out_mangled = fmangled;
+    return 1;
+}
+
 static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int count) {
     if (!node) return NULL;
     ASTNode *new_node = ast_clone(node);
@@ -572,7 +610,25 @@ static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int c
             break;
         case AST_STRUCT_INIT:
             if (new_node->data.struct_init.struct_name) { char *old = new_node->data.struct_init.struct_name; new_node->data.struct_init.struct_name = substitute_type(old, params, args, count); free(old); }
-            for (int i = 0; i < node->data.struct_init.field_count; i++) new_node->data.struct_init.fields[i] = specialize_node(node->data.struct_init.fields[i], params, args, count);
+            {
+                ASTNode *sgen = node->data.struct_init.struct_name ? monomorphization_lookup(node->data.struct_init.struct_name) : NULL;
+                size_t snlen = node->data.struct_init.struct_name ? strlen(node->data.struct_init.struct_name) : 0;
+                int in_own_spec = sgen && sgen->type == AST_STRUCT_DECL && sgen->data.struct_decl.generic_param_count > 0 && current_specialization_mangled &&
+                                  strncmp(current_specialization_mangled, node->data.struct_init.struct_name, snlen) == 0 && current_specialization_mangled[snlen] == '_';
+                for (int i = 0; i < node->data.struct_init.field_count; i++) {
+                    ASTNode *fld = node->data.struct_init.fields[i];
+                    char *hbase = NULL, *hmangled = NULL;
+                    if (in_own_spec && fld && fld->type == AST_FIELD_INIT && fld->data.field_init.name &&
+                        struct_field_ctor_hint(sgen, fld->data.field_init.name, params, args, count, &hbase, &hmangled)) {
+                        ctor_hint_base = hbase;
+                        ctor_hint_mangled = hmangled;
+                    }
+                    new_node->data.struct_init.fields[i] = specialize_node(fld, params, args, count);
+                    ctor_hint_base = NULL;
+                    ctor_hint_mangled = NULL;
+                    free(hbase); free(hmangled);
+                }
+            }
             break;
         case AST_FIELD_INIT: new_node->data.field_init.value = specialize_node(node->data.field_init.value, params, args, count); break;
         case AST_CALL:
@@ -627,7 +683,38 @@ static ASTNode *specialize_node(ASTNode *node, char **params, char **args, int c
             break;
         case AST_VAR_DECL:
             if (new_node->data.var_decl.type_name) { char *old = new_node->data.var_decl.type_name; new_node->data.var_decl.type_name = substitute_type(old, params, args, count); free(old); }
-            new_node->data.var_decl.init = specialize_node(node->data.var_decl.init, params, args, count); break;
+            {
+                // A constructor call in the initializer takes its type arguments from the declared type ('let v: Vec<T> = Vec::new()').
+                char *hbase = NULL, *hmangled = NULL;
+                const char *dt = node->data.var_decl.type_name;
+                const char *dlt = dt ? strchr(dt, '<') : NULL;
+                if (dlt && node->data.var_decl.init && node->data.var_decl.init->type == AST_CALL) {
+                    hbase = strndup(dt, (size_t)(dlt - dt));
+                    char *argtext = strdup(dlt + 1);
+                    char *gt = strrchr(argtext, '>');
+                    if (gt) *gt = '\0';
+                    int fn = 1;
+                    for (char *c = argtext; *c; c++) if (*c == ',') fn++;
+                    char **fsub = malloc(sizeof(char *) * fn);
+                    int fidx = 0;
+                    char *save = NULL;
+                    for (char *tok = strtok_r(argtext, ",", &save); tok && fidx < fn; tok = strtok_r(NULL, ",", &save)) {
+                        while (*tok == ' ') tok++;
+                        fsub[fidx++] = substitute_type(tok, params, args, count);
+                    }
+                    hmangled = mangle_name(hbase, fsub, fidx);
+                    ensure_nested_specialization(hbase, fsub, fidx, hmangled);
+                    for (int k = 0; k < fidx; k++) free(fsub[k]);
+                    free(fsub); free(argtext);
+                    ctor_hint_base = hbase;
+                    ctor_hint_mangled = hmangled;
+                }
+                new_node->data.var_decl.init = specialize_node(node->data.var_decl.init, params, args, count);
+                ctor_hint_base = NULL;
+                ctor_hint_mangled = NULL;
+                free(hbase); free(hmangled);
+            }
+            break;
         case AST_PARAM:
             if (new_node->data.param.type_name) { char *old = new_node->data.param.type_name; new_node->data.param.type_name = substitute_type(old, params, args, count); free(old); }
             break;
@@ -890,6 +977,14 @@ static void walk_and_specialize(ASTNode *node, char **params, char **args, int c
                          int gp_count = (generic_struct->type == AST_STRUCT_DECL) ? generic_struct->data.struct_decl.generic_param_count : generic_struct->data.enum_decl.generic_param_count;
                          if (gp_count > 0) {
                              // Implicitly generic method call like Vec::new()
+                             if (ctor_hint_base && ctor_hint_mangled && strcmp(base, ctor_hint_base) == 0) {
+                                 char *hinted_name = malloc(strlen(ctor_hint_mangled) + 1 + strlen(method) + 1);
+                                 sprintf(hinted_name, "%s_%s", ctor_hint_mangled, method);
+                                 free(node->data.call.name);
+                                 node->data.call.name = hinted_name;
+                                 free(name_copy);
+                                 goto done_call;
+                             }
                              char **m_args = malloc(sizeof(char*) * gp_count);
                              for (int i = 0; i < gp_count; i++) m_args[i] = "i32"; // Heuristic
                              char *mangled_struct = mangle_name(base, m_args, gp_count);
@@ -981,9 +1076,27 @@ done_call:;
             }
             for (int i = 0; i < node->data.call.arg_count; i++) walk_and_specialize(node->data.call.args[i], params, args, count);
             break;
-        case AST_VAR_DECL:
-            if (node->data.var_decl.init) {
-                walk_and_specialize(node->data.var_decl.init, params, args, count);
+        case AST_VAR_DECL: {
+            // With an explicit generic annotation, the initializer 'Type::new()' takes its type arguments from the annotation,
+            // so the initializer is walked only after the annotation has been specialized.
+            ASTNode *vinit = node->data.var_decl.init;
+            int defer_init = 0;
+            if (vinit && vinit->type == AST_CALL && vinit->data.call.name && node->data.var_decl.type_name) {
+                const char *tlt = strchr(node->data.var_decl.type_name, '<');
+                if (tlt) {
+                    size_t tblen = (size_t)(tlt - node->data.var_decl.type_name);
+                    const char *cn = vinit->data.call.name;
+                    char *tbase = strndup(node->data.var_decl.type_name, tblen);
+                    ASTNode *tgen = monomorphization_lookup(tbase);
+                    free(tbase);
+                    // Enum variant constructors keep their own retargeting; only generic structs take this path.
+                    defer_init = tgen && tgen->type == AST_STRUCT_DECL &&
+                                 strncmp(cn, node->data.var_decl.type_name, tblen) == 0 &&
+                                 (strncmp(cn + tblen, "::", 2) == 0 || cn[tblen] == '_');
+                }
+            }
+            if (vinit && !defer_init) {
+                walk_and_specialize(vinit, params, args, count);
             }
             if (node->data.var_decl.type_name) {
                 char *orig_type = strdup(node->data.var_decl.type_name);
@@ -1031,6 +1144,19 @@ done_call:;
                         
                         // If the init is a call to a variant of this enum, mangle it too
                         retarget_variant_call(node->data.var_decl.init, monomorphization_lookup(base), mangled);
+
+                        // 'Type::method(...)' as the initializer becomes '<mangled>_method(...)' with the annotated arguments.
+                        if (defer_init) {
+                            char *call_name = vinit->data.call.name;
+                            size_t blen = strlen(base);
+                            if (strncmp(call_name, base, blen) == 0 && (strncmp(call_name + blen, "::", 2) == 0 || call_name[blen] == '_')) {
+                                const char *method_part = call_name + blen + (call_name[blen] == '_' ? 1 : 2);
+                                char *new_call = malloc(strlen(mangled) + 1 + strlen(method_part) + 1);
+                                sprintf(new_call, "%s_%s", mangled, method_part);
+                                free(vinit->data.call.name);
+                                vinit->data.call.name = new_call;
+                            }
+                        }
 
                         if (node->data.var_decl.type_name) { free(node->data.var_decl.type_name); }
                         node->data.var_decl.type_name = strdup(mangled);
@@ -1134,8 +1260,63 @@ done_call:;
                     }
                 }
             }
+            if (vinit && defer_init) {
+                walk_and_specialize(vinit, params, args, count);
+            }
             break;
+        }
         case AST_STRUCT_INIT:
+            // Inside a specialization of a generic struct, a literal of that struct is the specialization itself,
+            // and a constructor call used as a field value takes the field's declared type.
+            if (node->data.struct_init.struct_name && !strchr(node->data.struct_init.struct_name, '<') && current_specialization_mangled) {
+                const char *sn = node->data.struct_init.struct_name;
+                size_t snlen = strlen(sn);
+                ASTNode *sgen = monomorphization_lookup(sn);
+                if (sgen && sgen->type == AST_STRUCT_DECL && sgen->data.struct_decl.generic_param_count > 0 &&
+                    strncmp(current_specialization_mangled, sn, snlen) == 0 && current_specialization_mangled[snlen] == '_') {
+                    for (int fi = 0; fi < node->data.struct_init.field_count; fi++) {
+                        ASTNode *fld = node->data.struct_init.fields[fi];
+                        if (!fld || fld->type != AST_FIELD_INIT || !fld->data.field_init.value) continue;
+                        ASTNode *val = fld->data.field_init.value;
+                        if (val->type != AST_CALL || !val->data.call.name) continue;
+                        const char *decl_type = NULL;
+                        for (int di = 0; di < sgen->data.struct_decl.field_count; di++) {
+                            ASTNode *df = sgen->data.struct_decl.fields[di];
+                            if (df && df->type == AST_PARAM && df->data.param.name && fld->data.field_init.name &&
+                                strcmp(df->data.param.name, fld->data.field_init.name) == 0) decl_type = df->data.param.type_name;
+                        }
+                        const char *dlt = decl_type ? strchr(decl_type, '<') : NULL;
+                        if (!dlt) continue;
+                        size_t fblen = (size_t)(dlt - decl_type);
+                        const char *cn = val->data.call.name;
+                        if (strncmp(cn, decl_type, fblen) != 0 || !(strncmp(cn + fblen, "::", 2) == 0 || cn[fblen] == '_')) continue;
+                        const char *method_part = cn + fblen + (cn[fblen] == '_' ? 1 : 2);
+                        char *fbase = strndup(decl_type, fblen);
+                        char *fargs_text = strdup(dlt + 1);
+                        char *fgt = strrchr(fargs_text, '>');
+                        if (fgt) *fgt = '\0';
+                        int fn = 1;
+                        for (char *c = fargs_text; *c; c++) if (*c == ',') fn++;
+                        char **fsub = malloc(sizeof(char *) * fn);
+                        int fidx = 0;
+                        char *save = NULL;
+                        for (char *tok = strtok_r(fargs_text, ",", &save); tok && fidx < fn; tok = strtok_r(NULL, ",", &save)) {
+                            while (*tok == ' ') tok++;
+                            fsub[fidx++] = substitute_type(tok, params, args, count);
+                        }
+                        char *fmangled = mangle_name(fbase, fsub, fidx);
+                        ensure_nested_specialization(fbase, fsub, fidx, fmangled);
+                        char *new_call = malloc(strlen(fmangled) + 1 + strlen(method_part) + 1);
+                        sprintf(new_call, "%s_%s", fmangled, method_part);
+                        free(val->data.call.name);
+                        val->data.call.name = new_call;
+                        for (int k = 0; k < fidx; k++) free(fsub[k]);
+                        free(fsub); free(fmangled); free(fbase); free(fargs_text);
+                    }
+                    free(node->data.struct_init.struct_name);
+                    node->data.struct_init.struct_name = strdup(current_specialization_mangled);
+                }
+            }
             if (node->data.struct_init.struct_name) {
                 ASTNode *generic = monomorphization_lookup(node->data.struct_init.struct_name);
                 if (generic && generic->type == AST_STRUCT_DECL && generic->data.struct_decl.generic_param_count > 0 && !strchr(node->data.struct_init.struct_name, '<')) {
@@ -1517,7 +1698,8 @@ done_call:;
                 }
                 free(type_name);
             }
-            if (node->data.impl_block.methods) {
+            // Bodies of a generic impl have unresolved type parameters; only their specialized copies are walked.
+            if (node->data.impl_block.methods && !(count == 0 && (node->data.impl_block.generic_param_count > 0 || (sname && strchr(sname, '<'))))) {
                 for (int i = 0; i < node->data.impl_block.method_count; i++) walk_and_specialize(node->data.impl_block.methods[i], params, args, count);
             }
         }
@@ -1674,6 +1856,20 @@ void monomorphization_emit_methods(FILE *out, Target target) {
         emit_curr = emit_curr->next;
     }
     
+    // Prototypes first, so specialized methods can call each other regardless of emission order.
+    if (target.backend == BACKEND_C) {
+        emit_curr = specializations;
+        while (emit_curr) {
+            if (emit_curr->node->type == AST_FUNC) {
+                const char *pname = emit_curr->node->data.func.name;
+                int skip = strstr(pname, "Ident") || strstr(pname, "char*") || strstr(pname, "mut_T") || strstr(pname, "mut T") ||
+                           strstr(pname, "String") || strstr(pname, "struct mut") || strstr(pname, "Option_Self_Item");
+                if (!skip) codegen_emit_prototype(emit_curr->node, out);
+            }
+            emit_curr = emit_curr->next;
+        }
+    }
+
     emit_curr = specializations;
     while (emit_curr) {
         if (emit_curr->node->type != AST_STRUCT_DECL && emit_curr->node->type != AST_ENUM_DECL) {

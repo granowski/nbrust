@@ -443,6 +443,7 @@ int main(int argc, char **argv) {
 static int prelude_checked = 0;
 static int option_available = 0;
 static int result_available = 0;
+static int vec_available = 0;
 
 // Built-in Result: the enum plus the methods the language prelude provides. Failure paths abort through the C runtime helper.
 static const char *RESULT_PRELUDE =
@@ -472,6 +473,24 @@ static const char *RESULT_PRELUDE =
     "            Result::Ok(val) => { return val; }\n"
     "            Result::Err(_) => { unsafe { __nbrust_panic(msg); } }\n"
     "        }\n"
+    "    }\n"
+    "}\n";
+
+static const char *VEC_PRELUDE =
+    "pub struct Vec<T> { data: *mut T, len: usize, cap: usize, }\n"
+    "impl<T> Vec<T> {\n"
+    "    pub fn new() -> Vec<T> { return Vec { data: 0 as *mut T, len: 0, cap: 0 }; }\n"
+    "    pub fn len(&self) -> usize { return self.len; }\n"
+    "    pub fn index(&self, i: usize) -> T { return unsafe { *(self.data + i) }; }\n"
+    "    pub fn push(&mut self, item: T) {\n"
+    "        if self.len == self.cap {\n"
+    "            let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };\n"
+    "            let new_data: *mut T = unsafe { realloc(self.data as *mut void, new_cap * sizeof(T)) as *mut T };\n"
+    "            self.data = new_data;\n"
+    "            self.cap = new_cap;\n"
+    "        }\n"
+    "        unsafe { *(self.data + self.len) = item };\n"
+    "        self.len = self.len + 1;\n"
     "    }\n"
     "}\n";
 
@@ -523,23 +542,10 @@ static void maybe_inject_prelude(const char *path, const char *source) {
         result_available = 1;
         strcat(prelude, RESULT_PRELUDE);
     }
-    if (strstr(source, "Vec") && !strstr(source, "struct Vec"))
-        strcat(prelude, "pub struct Vec<T> { data: *mut T, len: usize, cap: usize, }\n"
-                        "impl<T> Vec<T> {\n"
-                        "    pub fn new() -> Vec<T> { return Vec { data: 0 as *mut T, len: 0, cap: 0 }; }\n"
-                        "    pub fn len(&self) -> usize { return self.len; }\n"
-                        "    pub fn index(&self, i: usize) -> T { return unsafe { *(self.data + i) }; }\n"
-                        "    pub fn push(&mut self, item: T) {\n"
-                        "        if self.len == self.cap {\n"
-                        "            let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };\n"
-                        "            let new_data: *mut T = unsafe { realloc(self.data as *mut void, new_cap * sizeof(T)) as *mut T };\n"
-                        "            self.data = new_data;\n"
-                        "            self.cap = new_cap;\n"
-                        "        }\n"
-                        "        unsafe { *(self.data + self.len) = item };\n"
-                        "        self.len = self.len + 1;\n"
-                        "    }\n"
-                        "}\n");
+    if (strstr(source, "Vec") && !strstr(source, "struct Vec") && !vec_available) {
+        vec_available = 1;
+        strcat(prelude, VEC_PRELUDE);
+    }
     if (strstr(source, "String") && !strstr(source, "struct String"))
         strcat(prelude, "pub struct String { data: &str, }\n"
                         "impl String {\n"
@@ -576,6 +582,10 @@ static void load_std_for_use(ASTNode *use_node, Target target) {
         if (!std_use_table[i].loaded) {
             std_use_table[i].loaded = 1;
             ensure_option_result_prelude();
+            if (strstr(std_use_table[i].file, "hashset") && !vec_available) {
+                vec_available = 1;
+                inject_prelude(VEC_PRELUDE);
+            }
             process_file(std_use_table[i].file, target);
         }
         // 'use std::io;' and 'use std::io::{self, ...};' make the module name usable as a path prefix.

@@ -1317,6 +1317,19 @@ static void codegen_node_ext(ASTNode *node, FILE *out, int is_expr) {
                 }
             } else {
                 const char *unop_str = strncmp(node->data.unop.op, "&mut", 4) == 0 ? "&" : node->data.unop.op;
+                ASTNode *operand = node->data.unop.expr;
+                if (unop_str[0] == '&' && (operand->type == AST_LITERAL || operand->type == AST_CHAR_LITERAL || operand->type == AST_BOOL_LITERAL ||
+                                           operand->type == AST_CALL || operand->type == AST_METHOD_CALL || operand->type == AST_BINOP)) {
+                    // A literal or computed value has no address; bind it to a compound literal of its resolved type.
+                    if (!operand->resolved_type) {
+                        fprintf(stderr, "codegen error: line %d: cannot take a reference to a temporary whose type is unresolved\n", node->line);
+                        exit(1);
+                    }
+                    fprintf(out, "(&(%s){", map_type(type_to_string(operand->resolved_type)));
+                    codegen_node_ext(operand, out, 1);
+                    fprintf(out, "})");
+                    break;
+                }
                 fprintf(out, "(%s", unop_str);
                 codegen_node_ext(node->data.unop.expr, out, 1);
                 fprintf(out, ")");

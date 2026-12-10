@@ -132,6 +132,44 @@ static Type *parse_type_string(const char *type_name, int line) {
 
     if (tc_is_generic_name(type_name)) return type_generic(type_name);
 
+    // A generic type applied to arguments, such as 'Vec<T>' or 'Option<char>'.
+    const char *lt = strchr(type_name, '<');
+    if (lt && type_name[tlen - 1] == '>') {
+        char *base = strndup(type_name, (size_t)(lt - type_name));
+        Symbol *base_sym = symbol_table_lookup(current_table, base);
+        if (!base_sym || !base_sym->type) tc_fail(line, "unknown generic type '%s' in '%s'", base, type_name);
+        free(base);
+        // If any argument names a generic parameter in scope, the instance is only known after specialization.
+        const char *c = lt + 1;
+        while (*c) {
+            if (isalpha((unsigned char)*c) || *c == '_') {
+                const char *start = c;
+                while (isalnum((unsigned char)*c) || *c == '_') c++;
+                char *ident = strndup(start, (size_t)(c - start));
+                int is_param = tc_is_generic_name(ident);
+                free(ident);
+                if (is_param) return type_generic(type_name);
+            } else {
+                c++;
+            }
+        }
+        // Concrete arguments: the specialized type is registered under its mangled name ('Vec<i32>' -> 'Vec_i32').
+        char *mangled = strdup(type_name);
+        char *w = mangled;
+        for (const char *r = type_name; *r; r++) {
+            if (*r == '<' || *r == ',') *w++ = '_';
+            else if (*r == '>' || *r == ' ') continue;
+            else *w++ = *r;
+        }
+        *w = '\0';
+        Symbol *spec = symbol_table_lookup(current_table, mangled);
+        if (spec && spec->type) {
+            free(mangled);
+            return spec->type;
+        }
+        tc_fail(line, "no specialization '%s' found for type '%s'", mangled, type_name);
+    }
+
     // Check symbol table for structs/enums
     Symbol *s = symbol_table_lookup(current_table, type_name);
     if (s && s->type) return s->type;
@@ -161,6 +199,10 @@ static int tc_variant_count = 0;
 static int tc_variant_cap = 0;
 
 static void tc_register_variant(ASTNode *enum_node, ASTNode *variant) {
+    for (int i = 0; i < tc_variant_count; i++) {
+        if (strcmp(tc_variants[i].enum_name, enum_node->data.enum_decl.name) == 0 &&
+            strcmp(tc_variants[i].variant, variant->data.enum_variant.name) == 0) return;
+    }
     if (tc_variant_count >= tc_variant_cap) {
         tc_variant_cap = tc_variant_cap ? tc_variant_cap * 2 : 64;
         tc_variants = realloc(tc_variants, sizeof(TcVariant) * tc_variant_cap);
@@ -342,6 +384,8 @@ void type_checker_declare(ASTNode *node) {
         symbol_table_insert(current_table, node->data.struct_decl.name, type_struct(node->data.struct_decl.name));
     } else if (node->type == AST_ENUM_DECL) {
         symbol_table_insert(current_table, node->data.enum_decl.name, type_enum(node->data.enum_decl.name));
+        // Variants are needed to type pattern bindings in function bodies that are checked before the enum itself is.
+        for (int i = 0; i < node->data.enum_decl.variant_count; i++) tc_register_variant(node, node->data.enum_decl.variants[i]);
     }
 }
 
@@ -449,15 +493,12 @@ static Type *check_node(ASTNode *node) {
             }
             if (node->data.var_decl.init) {
                 Type *init_t = check_node(node->data.var_decl.init);
-                if (!t) t = init_t; // Simple type inference
-                
-                // If it's a call like Point::new(), use the returned type
-                if (node->data.var_decl.init->type == AST_CALL || node->data.var_decl.init->type == AST_STRUCT_INIT) {
-                    if (init_t) t = init_t;
-                }
+                // An explicit annotation wins; without one the type comes from the initializer.
+                int annotated = t != NULL;
+                if (!t) t = init_t;
 
                 // If t is Result<i32, &str> and init_t is Result_int_Refstr, use the specialized type
-                if (t && init_t && (t->kind == TYPE_ENUM || t->kind == TYPE_STRUCT) && init_t->kind == TYPE_STRUCT) {
+                if (t && init_t && (t->kind == TYPE_ENUM || t->kind == TYPE_STRUCT) && init_t->kind == TYPE_STRUCT && !(annotated && t->kind == TYPE_STRUCT)) {
                     const char *target_name = (t->kind == TYPE_ENUM) ? t->data.enum_type.name : t->data.struct_type.name;
                     if (target_name && strstr(init_t->data.struct_type.name, target_name)) {
                         t = init_t;
@@ -517,7 +558,9 @@ static Type *check_node(ASTNode *node) {
                     method->resolved_type = func_t;
                 }
             }
-            for (int i = 0; i < node->data.impl_block.method_count; i++) {
+            // Bodies of generic impls are checked in their specialized copies, where the type arguments are concrete.
+            int check_bodies = node->data.impl_block.generic_param_count == 0;
+            for (int i = 0; check_bodies && i < node->data.impl_block.method_count; i++) {
                 ASTNode *method = node->data.impl_block.methods[i];
                 if (method->type == AST_FUNC) {
                     SymbolTable *method_scope = symbol_table_new(current_table, method->data.func.name);
@@ -806,6 +849,7 @@ static Type *check_node(ASTNode *node) {
         }
         case AST_METHOD_CALL: {
             Type *receiver_t = check_node(node->data.method_call.receiver);
+            for (int ai = 0; ai < node->data.method_call.arg_count; ai++) check_node(node->data.method_call.args[ai]);
             // Ensure receiver IDENT has the same type
             node->data.method_call.receiver->resolved_type = receiver_t;
             Type *inner_t = receiver_t;

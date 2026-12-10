@@ -63,7 +63,7 @@ for test_file in "$TEST_DIR"/*.rs; do
         # However, some tests might not have a main function or might be library components.
         # We'll check if the binary was actually created.
         if [ -f "$TMP_BIN" ]; then
-            "$TMP_BIN" > /dev/null 2>&1
+            "$TMP_BIN" > /dev/null 2>&1 < /dev/null
             RUN_RET=$?
             # Some tests return non-zero values as success
             if [ $RUN_RET -eq 0 ] || \
